@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.jobs import dispatch_alerts as da  # noqa: E402
+from app.jobs.alerting.delivery import COLLECTION as DELIVERIES, delivery_key  # noqa: E402
 from app.jobs.alerting.messaging import FcmSender, PUSH_BODY, PUSH_TITLE, SendResult  # noqa: E402
 
 from app.notification_registrations import COLLECTION, RegistrationStore, registration_id  # noqa: E402
@@ -116,6 +117,9 @@ def cleanup(db) -> None:
     db.collection("users").document(UID).delete()
     db.collection(COLLECTION).document(registration_id(DEVICE_TOKEN)).delete()
     log_id = da.dispatch_key(UID, f"{CITY}_2026-07-24", "respiratory")
+    db.collection(DELIVERIES).document(
+        delivery_key(log_id, registration_id(DEVICE_TOKEN))
+    ).delete()
     db.collection("alertDispatchLog").document(log_id).delete()
     (
         db.collection("userAlerts")

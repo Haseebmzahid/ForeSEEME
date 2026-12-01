@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from delivery_fakes import MemoryDeliveries
 from app.notification_registrations import Registration
 from app.jobs import dispatch_alerts as job
 from app.jobs.alerting.messaging import SendResult
@@ -82,8 +83,9 @@ class FakeSender:
         return self.result
 
 
-class FakeRepository:
+class FakeRepository(MemoryDeliveries):
     def __init__(self):
+        super().__init__()
         self.logs: dict[str, dict] = {}
         self.alerts: dict[tuple[str, str], dict] = {}
         self.pruned: list[str] = []
@@ -258,6 +260,6 @@ def test_invalid_token_pruned_once_across_reruns() -> None:
             now=NOW,
         )
 
-    # Pruned exactly once (first run); re-runs are idempotent, no re-prune, no inbox.
+    # Pruned exactly once (first run); re-runs are idempotent, no re-prune, one inbox item.
     assert repo.pruned == ["asthma_ok"]
-    assert repo.alerts == {}
+    assert len(repo.alerts) == 1

@@ -48,13 +48,8 @@ class AdherenceNotifier extends AsyncNotifier<void> {
   }
 
   /// Deterministic log ID generator matching medication and time securely
-  String generateLogId(String medicationId, DateTime date, String timeString) {
-    final normalizedDate = _dateOnly(date);
-    final dString =
-        '${normalizedDate.year.toString().padLeft(4, '0')}-${normalizedDate.month.toString().padLeft(2, '0')}-${normalizedDate.day.toString().padLeft(2, '0')}';
-    final tString = timeString.replaceAll(':', '');
-    return '${medicationId}_${dString}_$tString';
-  }
+  String generateLogId(String medicationId, DateTime date, String timeString) =>
+      AdherenceLogModel.doseId(medicationId, date, timeString);
 
   /// Updates or creates the adherence log for a specific dose
   Future<void> updateStatus({
@@ -86,7 +81,6 @@ class AdherenceNotifier extends AsyncNotifier<void> {
         timestamp: now,
       );
 
-      // Write directly (creates or overwrites the deterministic ID)
       await repo.logDose(log);
 
       state = const AsyncValue.data(null);

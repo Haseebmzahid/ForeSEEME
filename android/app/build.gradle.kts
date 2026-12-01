@@ -45,6 +45,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        testInstrumentationRunner = "com.example.fyp_foreseeme.NotificationProvenanceTest"
 
         // Injected into AndroidManifest.xml as ${MAPS_API_KEY}; sourced from the
         // git-ignored local.properties so the key is not committed.

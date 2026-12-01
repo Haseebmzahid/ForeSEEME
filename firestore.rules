@@ -190,6 +190,8 @@ service cloud.firestore {
       // existing document.
       allow update: if owns(userId)
                     && resource != null
+                    && request.resource.data.get('read', false) == true
+                    && request.resource.data.get('readAt', null) == request.time
                     && request.resource.data.keys().hasOnly([
                          'title', 'body', 'category', 'city', 'riskLevel',
                          'disease', 'recommendation', 'deepLink', 'riskEstimateId',
@@ -219,6 +221,16 @@ service cloud.firestore {
                          == resource.data.get('riskEstimateId', null)
                     && request.resource.data.get('createdAt', null)
                          == resource.data.get('createdAt', null);
+    }
+
+    // Admin SDK only. Publisher audit records and sending leases are excluded
+    // from every client role, including MFA administrators.
+    match /alertWorkerLeases/{job} {
+      allow read, write: if false;
+    }
+
+    match /systemUpdatePublications/{id} {
+      allow read, write: if false;
     }
 
     // Risk projection for verified sessions. The audited admin API writes it.

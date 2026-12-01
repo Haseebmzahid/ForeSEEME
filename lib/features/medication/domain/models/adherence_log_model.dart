@@ -106,6 +106,9 @@ class AdherenceLogModel {
   /// Convenience getter returning the stored date as a "yyyy-MM-dd" string.
   String get dateString => _dateOnlyString(date);
 
+  static String doseId(String medicationId, DateTime date, String time) =>
+      '${medicationId}_${_dateOnlyString(date)}_${time.replaceAll(':', '')}';
+
   AdherenceLogModel copyWith({
     String? id,
     String? medicationId,

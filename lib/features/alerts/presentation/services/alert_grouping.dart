@@ -43,9 +43,6 @@ List<AlertDateGroup> groupAlertsByDate(
   List<UserAlertModel> alerts, {
   required DateTime now,
 }) {
-  final today = DateTime(now.year, now.month, now.day);
-  final yesterday = today.subtract(const Duration(days: 1));
-
   final groups = <AlertDateGroup>[];
   String? currentHeader;
   var currentBucket = <UserAlertModel>[];
@@ -53,9 +50,7 @@ List<AlertDateGroup> groupAlertsByDate(
 
   void flush() {
     if (currentHeader != null && currentBucket.isNotEmpty) {
-      groups.add(
-        AlertDateGroup(header: currentHeader, alerts: currentBucket),
-      );
+      groups.add(AlertDateGroup(header: currentHeader, alerts: currentBucket));
     }
   }
 
@@ -65,7 +60,7 @@ List<AlertDateGroup> groupAlertsByDate(
       undated.add(alert);
       continue;
     }
-    final header = _headerFor(createdAt, today: today, yesterday: yesterday);
+    final header = inboxDateHeading(createdAt, now: now);
     if (header != currentHeader) {
       flush();
       currentHeader = header;
@@ -82,11 +77,11 @@ List<AlertDateGroup> groupAlertsByDate(
   return groups;
 }
 
-String _headerFor(
-  DateTime createdAt, {
-  required DateTime today,
-  required DateTime yesterday,
-}) {
+String inboxDateHeading(DateTime? timestamp, {required DateTime now}) {
+  if (timestamp == null) return 'Earlier';
+  final createdAt = timestamp.toLocal();
+  final today = DateTime(now.year, now.month, now.day);
+  final yesterday = DateTime(now.year, now.month, now.day - 1);
   final day = DateTime(createdAt.year, createdAt.month, createdAt.day);
   if (day == today) return 'Today';
   if (day == yesterday) return 'Yesterday';

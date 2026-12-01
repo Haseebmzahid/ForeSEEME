@@ -11,6 +11,7 @@ import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fyp_foreseeme/features/alerts/data/repositories/firestore_user_alerts_repository.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/alert_inbox_screen.dart';
@@ -27,8 +28,12 @@ import 'package:fyp_foreseeme/features/health_profile/presentation/health_profil
 
 const _repo = StaticRecommendationRepository();
 
-UserModel _user() =>
-    UserModel(uid: 'u1', email: 'a@b.com', createdAt: DateTime.utc(2026, 1, 1));
+UserModel _user() => UserModel(
+  uid: 'u1',
+  email: 'a@b.com',
+  createdAt: DateTime.utc(2026, 1, 1),
+  emailVerified: true,
+);
 
 Map<String, dynamic> _alertDoc() => {
   'title': 'Air quality rising in Lahore',
@@ -84,6 +89,7 @@ Widget _healthInsights() => ProviderScope(
 );
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
   group('Sprint 4 accessibility guidelines', () {
     testWidgets('alert inbox meets tap-target and labelled-target guidelines', (
       tester,

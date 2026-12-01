@@ -3,7 +3,7 @@
 // The backend engine (`dispatch_alerts._alert_body`) is the only writer of
 // `userAlerts/{uid}/items/{logId}`. This test seeds a document with that exact
 // frozen shape into a fake Firestore, then drives the REAL Flutter read path
-// (`FirestoreUserAlertsRepository` → `userAlertsStreamProvider` →
+// (`FirestoreUserAlertsRepository` → UID-scoped inbox providers →
 // `AlertInboxScreen`) to prove the contract end-to-end: a delivered alert
 // appears in the owner's inbox, is user-scoped, and unread→read persists back to
 // Firestore. It also proves the deep-link engagement hook fires on an inbox tap.
@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fyp_foreseeme/features/alerts/data/repositories/firestore_user_alerts_repository.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/services/alert_analytics.dart';
@@ -28,6 +29,7 @@ UserModel _user(String uid) => UserModel(
   uid: uid,
   email: '$uid@b.com',
   createdAt: DateTime.utc(2026, 1, 1),
+  emailVerified: true,
 );
 
 /// The exact document the backend engine writes on a successful send.
@@ -145,6 +147,7 @@ void main() {
     testWidgets(
       'inbox renders the engine alert and logs an inbox open on tap',
       (tester) async {
+        SharedPreferences.setMockInitialValues({});
         final firestore = await _seed();
         final analytics = RecordingAnalytics();
 

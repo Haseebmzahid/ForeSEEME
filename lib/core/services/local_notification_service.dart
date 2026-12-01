@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import '../../features/medication/domain/services/notification_identity.dart';
+import '../../features/medication/domain/services/medication_notification_action.dart';
 
 class LocalNotificationService {
   LocalNotificationService._();
@@ -40,7 +43,44 @@ class LocalNotificationService {
   /// [initialize] has run — [_notificationsPlugin] is created eagerly.
   static FlutterLocalNotificationsPlugin get plugin => _notificationsPlugin;
 
-  static bool _initialized = false;
+  static Future<void>? _initialization;
+  static String? _configuredTimeZone;
+  static NotificationResponse? _launchResponse;
+  static Future<MedicationActionEvent?>? _launchAction;
+  static const _deliveryChannel = MethodChannel(
+    'fyp_foreseeme/medication_delivery',
+  );
+  // Buffer native callbacks during Firebase startup, before the app subscribes.
+  static final _actions = StreamController<Future<MedicationActionEvent?>>();
+  static Stream<Future<MedicationActionEvent?>> get onMedicationAction =>
+      _actions.stream;
+
+  static const _actionCategory = 'medication-dose-v1';
+  static const _iosActions = [
+    MedicationNotificationAction.taken,
+    MedicationNotificationAction.snooze10,
+    MedicationNotificationAction.snooze20,
+    MedicationNotificationAction.snooze30,
+  ];
+  static const _androidActions = [
+    MedicationNotificationAction.taken,
+    MedicationNotificationAction.snooze10,
+    MedicationNotificationAction.snoozeMenu,
+  ];
+
+  @visibleForTesting
+  static DarwinNotificationCategory get medicationActionCategory =>
+      DarwinNotificationCategory(
+        _actionCategory,
+        actions: [
+          for (final action in _iosActions)
+            DarwinNotificationAction.plain(
+              action.id,
+              action.label,
+              options: {DarwinNotificationActionOption.foreground},
+            ),
+        ],
+      );
 
   /// Broadcasts the `payload` of every notification tap received while the
   /// app process is alive (foreground or backgrounded-but-running). A
@@ -52,6 +92,82 @@ class LocalNotificationService {
       StreamController<String>.broadcast();
 
   static const pushPayloadPrefix = 'foreseeme-push-v1:';
+  static const _medicationCategories = {
+    'action',
+    'recovery',
+    'celebration',
+    'reflection',
+    'coaching',
+  };
+
+  static String? _medicationCategory(String? payload) {
+    if (_medicationCategories.contains(payload)) return payload;
+    if (payload == null || !payload.startsWith('{')) return null;
+    try {
+      final data = jsonDecode(payload);
+      if (data is Map &&
+          data['owner'] == 'medication_v1' &&
+          _medicationCategories.contains(data['category'])) {
+        return data['category'] as String;
+      }
+    } on FormatException {
+      return null;
+    }
+    return null;
+  }
+
+  @visibleForTesting
+  static ({String title, String body}) medicationSurfaceCopy(
+    String title,
+    String body,
+    String payload, {
+    required bool daily,
+  }) {
+    final category = _medicationCategory(payload);
+    if (daily || category == 'action') {
+      return (
+        title: 'Medication reminder',
+        body: 'It’s time for a scheduled dose. Open ForeSeeMe for details.',
+      );
+    }
+    if (category == 'coaching' || category == 'reflection') {
+      return (
+        title: 'Medication insight',
+        body: 'Open ForeSeeMe to see your medication insights.',
+      );
+    }
+    return (title: title, body: body);
+  }
+
+  /// Clear notifications registered before the private entry point and
+  /// neutral copy. The schedule ledger retains ownership and future snoozes.
+  static Future<void> removeLegacyMedicationNotifications() async {
+    if (kIsWeb || (!Platform.isAndroid && !Platform.isIOS)) return;
+    final ids = <int>{
+      for (final request in await plugin.pendingNotificationRequests())
+        if (_medicationCategory(request.payload) != null) request.id,
+    };
+    if (Platform.isAndroid) {
+      for (final item in await plugin.getActiveNotifications()) {
+        final id = item.id;
+        if (id != null &&
+            (item.channelId == _medicationChannelId ||
+                item.channelId == _coachingChannelId)) {
+          ids.add(id);
+        }
+      }
+    } else {
+      final delivered = await _deliveryChannel.invokeListMethod<Object?>(
+        'deliveredNotifications',
+      );
+      for (final item in delivered ?? []) {
+        if (item is Map && item['id'] is int) ids.add(item['id'] as int);
+      }
+    }
+    for (final id in ids) {
+      await plugin.cancel(id: id);
+    }
+  }
 
   static Stream<String> get onNotificationTapped => _tapController.stream.where(
     (payload) => !payload.startsWith(pushPayloadPrefix),
@@ -60,58 +176,129 @@ class LocalNotificationService {
   static Stream<String> get onPushNotificationTapped => _tapController.stream
       .where((payload) => payload.startsWith(pushPayloadPrefix));
 
-  static Future<void> initialize() async {
-    if (_initialized) return;
+  static Future<void> initialize() => _initialization ??= _initialize();
 
+  static Future<void> _initialize() async {
     await _configureLocalTimeZone();
 
     const androidInitSettings = AndroidInitializationSettings(
       '@mipmap/ic_launcher',
     );
 
-    const darwinInitSettings = DarwinInitializationSettings(
+    final darwinInitSettings = DarwinInitializationSettings(
       requestAlertPermission: true,
       requestBadgePermission: true,
       requestSoundPermission: true,
+      notificationCategories: [medicationActionCategory],
     );
 
-    const initSettings = InitializationSettings(
+    final initSettings = InitializationSettings(
       android: androidInitSettings,
       iOS: darwinInitSettings,
-      macOS: darwinInitSettings,
+      macOS: const DarwinInitializationSettings(),
     );
 
     await _notificationsPlugin.initialize(
       settings: initSettings,
       onDidReceiveNotificationResponse: _handleNotificationResponse,
     );
+    final launch = await _notificationsPlugin.getNotificationAppLaunchDetails();
+    if (launch?.didNotificationLaunchApp == true) {
+      _launchResponse = launch?.notificationResponse;
+      final response = _launchResponse;
+      if (response != null) _launchAction = _actionEvent(response);
+    }
     await _createMedicationReminderChannel();
     await _createCoachingChannel();
     await _requestAndroidPermissions();
-
-    _initialized = true;
   }
 
   static void _handleNotificationResponse(NotificationResponse response) {
-    final payload = response.payload;
-    if (payload != null && payload.isNotEmpty) {
-      _tapController.add(payload);
+    if (response.notificationResponseType ==
+        NotificationResponseType.selectedNotificationAction) {
+      _actions.add(_actionEvent(response));
+      return;
     }
+    final payload = bodyTapPayload(response);
+    if (payload != null) _tapController.add(payload);
   }
 
-  /// The payload of the notification that launched the app from a
-  /// terminated state, or null if the app wasn't launched by a tap. Reads
-  /// the plugin's launch details exactly once per cold start — call it after
-  /// [initialize] and after the router is ready to navigate.
+  @visibleForTesting
+  static String? bodyTapPayload(NotificationResponse? response) {
+    final payload = response?.payload;
+    if (response?.notificationResponseType !=
+            NotificationResponseType.selectedNotification ||
+        payload == null ||
+        payload.isEmpty) {
+      return null;
+    }
+    return payload;
+  }
+
+  @visibleForTesting
+  static Future<MedicationActionEvent?> parseMedicationAction(
+    NotificationResponse response,
+    Future<DateTime?> Function() lookupDelivery,
+  ) async {
+    final action = MedicationNotificationAction.parse(response.actionId);
+    final payload = response.payload;
+    final id = response.id;
+    if (response.notificationResponseType !=
+            NotificationResponseType.selectedNotificationAction ||
+        action == null ||
+        payload == null ||
+        id == null ||
+        MedicationReminderPayload.parse(payload) == null) {
+      return null;
+    }
+    return MedicationActionEvent(
+      action: action,
+      payload: payload,
+      notificationId: id,
+      deliveredAt: await lookupDelivery(),
+    );
+  }
+
+  static Future<MedicationActionEvent?> _actionEvent(
+    NotificationResponse response,
+  ) => parseMedicationAction(response, () async {
+    try {
+      final millis = await _deliveryChannel.invokeMethod<int>('deliveryTime', {
+        'id': response.id,
+        'action': response.actionId,
+        'payload': response.payload,
+      });
+      if (millis == null) return null;
+      final payload = jsonDecode(response.payload!) as Map;
+      if (payload['daily'] == true) {
+        // A repeating alarm has only a wall-clock slot in its static payload.
+        // Reject an occurrence if the phone has moved to a different zone.
+        final zone = await FlutterTimezone.getLocalTimezone();
+        if (payload['zone'] != zone.identifier) return null;
+      }
+      return DateTime.fromMillisecondsSinceEpoch(millis);
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  });
+
+  static Future<MedicationActionEvent?> consumeLaunchAction() async {
+    await _ensureInitialized();
+    final action = _launchAction;
+    _launchAction = null;
+    return action == null ? null : await action;
+  }
+
   static Future<String?> consumeLaunchPayload({bool push = false}) async {
     await _ensureInitialized();
-    final details = await _notificationsPlugin
-        .getNotificationAppLaunchDetails();
-    if (details == null || !details.didNotificationLaunchApp) return null;
-    final payload = details.notificationResponse?.payload;
-    return payload != null && payload.startsWith(pushPayloadPrefix) == push
-        ? payload
-        : null;
+    final payload = bodyTapPayload(_launchResponse);
+    if (payload == null || payload.startsWith(pushPayloadPrefix) != push) {
+      return null;
+    }
+    _launchResponse = null;
+    return payload;
   }
 
   /// Schedules (or reschedules in place) the primary daily reminder at
@@ -129,23 +316,18 @@ class LocalNotificationService {
     required String payload,
   }) async {
     await _ensureInitialized();
+    final copy = medicationSurfaceCopy(title, body, payload, daily: true);
     await _zonedScheduleDaily(
       notificationId: notificationId,
-      medicationName: title,
-      title: title,
-      body: body,
+      title: copy.title,
+      body: copy.body,
       scheduledDate: _nextDailyInstance(scheduledTime),
       payload: payload,
       scheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      channelId: _medicationChannelId,
-      channelName: _medicationChannelName,
-      channelDescription: _medicationChannelDescription,
     );
   }
 
-  /// Schedules a one-off (non-repeating) coaching notification — escalation
-  /// stages (recovery), weekly reflection, etc. Always on the lower-priority
-  /// [_coachingChannelId].
+  /// Schedules a one-off coaching notification or an actionable dose snooze.
   static Future<void> scheduleOnce({
     required int notificationId,
     required String title,
@@ -154,7 +336,12 @@ class LocalNotificationService {
     required String payload,
   }) async {
     await _ensureInitialized();
+    final details = scheduledNotificationDetails(payload, daily: false);
+    final copy = medicationSurfaceCopy(title, body, payload, daily: false);
     if (!scheduledTime.isAfter(DateTime.now())) {
+      if (details.android?.actions != null) {
+        throw StateError('The snooze delivery time has passed.');
+      }
       await _notificationsPlugin.cancel(id: notificationId);
       return;
     }
@@ -163,14 +350,10 @@ class LocalNotificationService {
     try {
       await _notificationsPlugin.zonedSchedule(
         id: notificationId,
-        title: title,
-        body: body,
+        title: copy.title,
+        body: copy.body,
         scheduledDate: zoned,
-        notificationDetails: _notificationDetails(
-          channelId: _coachingChannelId,
-          channelName: _coachingChannelName,
-          channelDescription: _coachingChannelDescription,
-        ),
+        notificationDetails: details,
         androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
         payload: payload,
       );
@@ -179,19 +362,17 @@ class LocalNotificationService {
         FlutterErrorDetails(
           exception: error,
           library: 'notifications',
-          context: ErrorDescription('scheduling one-off coaching notification'),
+          context: ErrorDescription(
+            'scheduling one-off medication notification',
+          ),
         ),
       );
       await _notificationsPlugin.zonedSchedule(
         id: notificationId,
-        title: title,
-        body: body,
+        title: copy.title,
+        body: copy.body,
         scheduledDate: zoned,
-        notificationDetails: _notificationDetails(
-          channelId: _coachingChannelId,
-          channelName: _coachingChannelName,
-          channelDescription: _coachingChannelDescription,
-        ),
+        notificationDetails: details,
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
         payload: payload,
       );
@@ -250,11 +431,7 @@ class LocalNotificationService {
     return medicationNotificationId('coaching:$key');
   }
 
-  static Future<void> _ensureInitialized() async {
-    if (!_initialized) {
-      await initialize();
-    }
-  }
+  static Future<void> _ensureInitialized() => initialize();
 
   static Future<void> _configureLocalTimeZone() async {
     tz.initializeTimeZones();
@@ -264,6 +441,7 @@ class LocalNotificationService {
     }
 
     final timeZoneInfo = await FlutterTimezone.getLocalTimezone();
+    _configuredTimeZone = timeZoneInfo.identifier;
     tz.setLocalLocation(tz.getLocation(timeZoneInfo.identifier));
   }
 
@@ -311,6 +489,7 @@ class LocalNotificationService {
     String channelId = _medicationChannelId,
     String channelName = _medicationChannelName,
     String channelDescription = _medicationChannelDescription,
+    bool actionable = false,
   }) {
     return NotificationDetails(
       android: AndroidNotificationDetails(
@@ -320,38 +499,67 @@ class LocalNotificationService {
         importance: Importance.high,
         priority: Priority.high,
         category: AndroidNotificationCategory.reminder,
+        actions: actionable
+            ? [
+                for (final action in _androidActions)
+                  AndroidNotificationAction(
+                    action.id,
+                    action.label,
+                    showsUserInterface: true,
+                    cancelNotification: false,
+                  ),
+              ]
+            : null,
       ),
-      iOS: const DarwinNotificationDetails(),
+      iOS: DarwinNotificationDetails(
+        categoryIdentifier: actionable ? _actionCategory : null,
+      ),
       macOS: const DarwinNotificationDetails(),
+    );
+  }
+
+  @visibleForTesting
+  static NotificationDetails scheduledNotificationDetails(
+    String payload, {
+    required bool daily,
+  }) {
+    final actionable = MedicationReminderPayload.parse(payload)?.daily == daily;
+    if (daily || actionable) {
+      return _notificationDetails(actionable: actionable);
+    }
+    return _notificationDetails(
+      channelId: _coachingChannelId,
+      channelName: _coachingChannelName,
+      channelDescription: _coachingChannelDescription,
     );
   }
 
   static Future<void> _zonedScheduleDaily({
     required int notificationId,
-    required String medicationName,
     required String title,
     required String body,
     required tz.TZDateTime scheduledDate,
     required String payload,
     required AndroidScheduleMode scheduleMode,
-    required String channelId,
-    required String channelName,
-    required String channelDescription,
   }) async {
+    final details = scheduledNotificationDetails(payload, daily: true);
+    final zone = _configuredTimeZone;
+    final dailyPayload = details.android?.actions != null && zone != null
+        ? jsonEncode({
+            ...jsonDecode(payload) as Map<String, dynamic>,
+            'zone': zone,
+          })
+        : payload;
     try {
       await _notificationsPlugin.zonedSchedule(
         id: notificationId,
         title: title,
         body: body,
         scheduledDate: scheduledDate,
-        notificationDetails: _notificationDetails(
-          channelId: channelId,
-          channelName: channelName,
-          channelDescription: channelDescription,
-        ),
+        notificationDetails: details,
         androidScheduleMode: scheduleMode,
         matchDateTimeComponents: DateTimeComponents.time,
-        payload: payload,
+        payload: dailyPayload,
       );
     } on Exception catch (error) {
       if (scheduleMode != AndroidScheduleMode.exactAllowWhileIdle) {
@@ -371,26 +579,20 @@ class LocalNotificationService {
       debugPrint(
         'Medication reminder exact scheduling failed. '
         'notificationId=$notificationId, '
-        'medicationName="$medicationName", '
-        'scheduledTime=${scheduledDate.toIso8601String()}, '
-        'exception="$error"',
+        'scheduledTime=${scheduledDate.toIso8601String()}.',
       );
       debugPrint(
         'Falling back to inexactAllowWhileIdle scheduling for '
-        'notificationId=$notificationId, medicationName="$medicationName".',
+        'notificationId=$notificationId.',
       );
 
       await _zonedScheduleDaily(
         notificationId: notificationId,
-        medicationName: medicationName,
         title: title,
         body: body,
         scheduledDate: scheduledDate,
         payload: payload,
         scheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        channelId: channelId,
-        channelName: channelName,
-        channelDescription: channelDescription,
       );
     }
   }

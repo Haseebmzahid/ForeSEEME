@@ -4,6 +4,10 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../domain/models/notification_content.dart';
+import '../../domain/models/medication_model.dart';
+import '../../domain/models/adherence_log_model.dart';
+import '../../domain/enums/medication_enums.dart';
+import '../../domain/services/medication_notification_action.dart';
 import '../../domain/services/notification_identity.dart';
 import '../../domain/services/notification_scheduler.dart';
 
@@ -25,7 +29,11 @@ class MedicationRefreshQueue {
 
   Future<void> run(Future<void> Function(bool Function()) work) {
     final version = ++_version;
-    final result = _tail.then((_) => work(() => version == _version));
+    return runMutation(() => work(() => version == _version));
+  }
+
+  Future<void> runMutation(Future<void> Function() work) {
+    final result = _tail.then((_) => work());
     _tail = result.catchError((Object _) {});
     return result;
   }
@@ -121,6 +129,182 @@ class MedicationScheduleLedger implements NotificationScheduler {
       jsonDecode(preferences.getString(storageKey) ?? '{}')
           as Map<String, dynamic>;
 
+  bool ownsReminder(MedicationReminderPayload reminder, int id) {
+    final entry = _read()[reminder.identity];
+    if (reminder.uid != uid ||
+        entry == null ||
+        entry['uid'] != uid ||
+        entry['id'] != id ||
+        entry['daily'] != reminder.daily) {
+      return false;
+    }
+    final time = DateTime.tryParse(entry['time'] as String? ?? '');
+    if (time == null) return false;
+    return reminder.daily
+        ? medicationDoseTime(time) == medicationDoseTime(reminder.delivery)
+        : time == reminder.delivery;
+  }
+
+  Future<bool> snooze({
+    required MedicationReminderPayload source,
+    required DateTime dose,
+    required DateTime delivery,
+    required bool Function() current,
+  }) async {
+    final entries = _read();
+    final key = source.snoozeIdentity(dose);
+    final prior = entries[key];
+    // The primary can start one snooze chain. Only the latest delivered
+    // snooze can extend it, once. Keep the entry after delivery for this check.
+    if (prior != null &&
+        (source.daily || prior['time'] != source.delivery.toIso8601String())) {
+      return false;
+    }
+    final pending = await inventory.pending();
+    if (!current()) return false;
+    final id =
+        prior?['id'] as int? ??
+        _allocate(key, {
+          ...entries.values.map((entry) => entry['id'] as int),
+          ...pending.map((item) => item.id),
+        });
+    entries[key] = {
+      'id': id,
+      'uid': uid,
+      'daily': false,
+      'time': delivery.toIso8601String(),
+      'snooze': true,
+    };
+    // Write ahead of the alarm so reconciliation can resume interrupted work.
+    await _save(entries);
+    try {
+      if (!current()) throw StateError('Session changed during snooze.');
+      if (prior != null) await platform.cancel(id);
+      if (!current()) throw StateError('Session changed during snooze.');
+      await _scheduleSnooze(key, id, delivery);
+      if (!current()) {
+        await platform.cancel(id);
+        throw StateError('Session changed during snooze.');
+      }
+    } catch (_) {
+      if (prior == null) {
+        entries.remove(key);
+      } else {
+        entries[key] = prior;
+      }
+      await _save(entries);
+      rethrow;
+    }
+    return true;
+  }
+
+  Future<void> cancelSnooze(
+    MedicationReminderPayload source,
+    DateTime dose,
+  ) async {
+    final entries = _read();
+    final entry = entries.remove(source.snoozeIdentity(dose));
+    if (entry == null || entry['uid'] != uid || entry['snooze'] != true) return;
+    await platform.cancel(entry['id'] as int);
+    await _save(entries);
+  }
+
+  Future<void> reconcileSnoozes({
+    required List<MedicationModel> medications,
+    required List<AdherenceLogModel> logs,
+    required bool Function() current,
+  }) async {
+    final entries = _read();
+    final pending = await inventory.pending();
+    final now = clock();
+    for (final item in entries.entries.toList()) {
+      if (!current()) break;
+      final entry = item.value;
+      if (entry['snooze'] != true || entry['uid'] != uid) continue;
+      final key = jsonDecode(item.key) as List;
+      final dose = DateTime.parse(key[4] as String);
+      final slot = int.parse(key[3] as String);
+      final delivery = DateTime.parse(entry['time'] as String);
+      final id = entry['id'] as int;
+      final time = medicationDoseTime(dose);
+      final active = medications.any(
+        (medication) =>
+            medication.uid == uid &&
+            medication.id == key[2] &&
+            medication.isActive &&
+            slot < medication.reminderTimes.length &&
+            medication.reminderTimes[slot] == time,
+      );
+      final finished = logs.any(
+        (log) =>
+            log.medicationId == key[2] &&
+            log.scheduledTime == time &&
+            log.date == DateTime(dose.year, dose.month, dose.day) &&
+            log.status != AdherenceStatus.pending,
+      );
+      if (!active || finished || !canSnoozeMedicationDose(dose, now)) {
+        await platform.cancel(id);
+        entries.remove(item.key);
+      } else if (delivery.isAfter(now) &&
+          !pending.any(
+            (alarm) =>
+                alarm.id == id &&
+                alarm.payload == _snoozeContent(item.key, delivery).payload,
+          )) {
+        await _scheduleSnooze(item.key, id, delivery);
+      }
+    }
+    await _save(entries);
+  }
+
+  Future<void> cancelSnoozesOutsideSession(String? activeUid) async {
+    final entries = _read();
+    for (final key in entries.keys.toList()) {
+      final entry = entries[key];
+      if (entry['snooze'] == true && entry['uid'] != activeUid) {
+        await platform.cancel(entry['id'] as int);
+        entries.remove(key);
+      }
+    }
+    await _save(entries);
+  }
+
+  NotificationContent _snoozeContent(String key, DateTime delivery) =>
+      NotificationContent(
+        category: NotificationCategory.action,
+        title: 'Medication reminder',
+        body: 'It’s time to take your scheduled medication.',
+        payload: _wrap(key, 'action', delivery, false),
+      );
+
+  Future<void> _scheduleSnooze(String key, int id, DateTime delivery) =>
+      platform.scheduleOnce(
+        notificationId: id,
+        content: _snoozeContent(key, delivery),
+        time: delivery,
+      );
+
+  String _wrap(String key, String category, DateTime time, bool daily) =>
+      jsonEncode({
+        'owner': 'medication_v1',
+        'uid': uid,
+        'identity': key,
+        'category': category,
+        'time': time.toIso8601String(),
+        'daily': daily,
+      });
+
+  // Android's plugin multiplies the ID by 16 for action PendingIntent
+  // request codes. Reserve the lower 28 bits across the schedule as well.
+  int _allocate(String key, Set<int> occupied) {
+    final actionCodes = occupied.map((id) => id & 0x0fffffff).toSet();
+    var id = hash(key);
+    while (actionCodes.contains(id & 0x0fffffff)) {
+      id = id == -0x40000000 ? -1 : id - 1;
+    }
+    return id;
+  }
+
   Map<String, dynamic>? _ownedPayload(MedicationPendingNotification item) {
     try {
       final data = jsonDecode(item.payload ?? '') as Map<String, dynamic>;
@@ -200,6 +384,7 @@ class MedicationScheduleLedger implements NotificationScheduler {
       final data = _ownedPayload(item);
       if (data != null &&
           data['daily'] == false &&
+          MedicationReminderPayload.parse(item.payload!)?.daily != false &&
           !DateTime.parse(data['time'] as String).isAfter(clock())) {
         await platform.cancel(item.id);
       }
@@ -208,6 +393,7 @@ class MedicationScheduleLedger implements NotificationScheduler {
       final entry = entries[key] as Map<String, dynamic>;
       if (entry['uid'] == uid &&
           entry['daily'] == false &&
+          entry['snooze'] != true &&
           !DateTime.parse(entry['time'] as String).isAfter(clock())) {
         await platform.cancel(entry['id'] as int);
         entries.remove(key);
@@ -246,6 +432,10 @@ class MedicationScheduleLedger implements NotificationScheduler {
     if (!current()) return;
     for (final item in pending) {
       final data = _ownedPayload(item);
+      if (MedicationReminderPayload.parse(item.payload ?? '')?.daily == false &&
+          entries[data?['identity']]?['id'] == item.id) {
+        continue;
+      }
       if (data != null && !_desired.containsKey(data['identity'])) {
         await platform.cancel(item.id);
       } else if (data != null) {
@@ -267,7 +457,9 @@ class MedicationScheduleLedger implements NotificationScheduler {
     final occupied = {...ownedIds, ...pending.map((p) => p.id)};
     for (final key in entries.keys.toList()) {
       final entry = entries[key] as Map<String, dynamic>;
-      if (entry['uid'] == uid && !_desired.containsKey(key)) {
+      if (entry['uid'] == uid &&
+          entry['snooze'] != true &&
+          !_desired.containsKey(key)) {
         await platform.cancel(entry['id'] as int);
         entries.remove(key);
       }
@@ -282,11 +474,8 @@ class MedicationScheduleLedger implements NotificationScheduler {
         continue;
       }
       final existingId = entries[item.key]?['id'] as int?;
-      var id = existingId ?? hash(item.key);
+      final id = existingId ?? _allocate(item.key, occupied);
       if (existingId == null) {
-        while (occupied.contains(id)) {
-          id = id == -0x40000000 ? -1 : id - 1;
-        }
         occupied.add(id);
       }
       // Write ahead so interruption/failure cannot leave an unowned alarm.
@@ -303,14 +492,7 @@ class MedicationScheduleLedger implements NotificationScheduler {
         category: content.category,
         title: content.title,
         body: content.body,
-        payload: jsonEncode({
-          'owner': 'medication_v1',
-          'uid': uid,
-          'identity': item.key,
-          'category': content.payload,
-          'time': request.time.toIso8601String(),
-          'daily': request.daily,
-        }),
+        payload: _wrap(item.key, content.payload, request.time, request.daily),
       );
       if (request.daily) {
         await platform.scheduleDaily(

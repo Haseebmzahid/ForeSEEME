@@ -15,6 +15,9 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import pytest
+
+from delivery_fakes import MemoryDeliveries
 from app.notification_registrations import Registration
 from app.jobs import compute_risk, dispatch_alerts, observability, weekly_report
 from app.jobs.alerting.messaging import SendResult
@@ -291,8 +294,9 @@ class _FakeSender:
         return self.result
 
 
-class _FakeDispatchRepo:
+class _FakeDispatchRepo(MemoryDeliveries):
     def __init__(self):
+        super().__init__()
         self.logs: dict[str, dict] = {}
         self.alerts: dict = {}
         self.pruned: list = []
@@ -351,6 +355,67 @@ def test_dispatch_send_failure_is_degraded() -> None:
     assert any(o.status == "failed" for o in outcomes)
     assert report.status == "degraded"
     assert hb.docs["dispatch_alerts"]["status"] == "degraded"
+
+
+def test_dispatch_directory_failure_is_not_a_healthy_zero_send():
+    class BrokenDirectory:
+        def users_in_city(self, city):
+            raise TimeoutError()
+
+    hb = FakeHeartbeat()
+    history = _FakeHistory({"Lahore": (_city_risk("High"), _city_risk("Low"))})
+    report, outcomes = dispatch_alerts.run_and_report(
+        history=history, directory=BrokenDirectory(), sender=_FakeSender(),
+        repository=_FakeDispatchRepo(), heartbeat=hb, cities=_DISPATCH_CITIES, now=_NOW,
+    )
+    assert not outcomes
+    assert report.status == "failed" and report.metrics["targeting_failed"] == 1
+    assert hb.docs["dispatch_alerts"]["metrics"]["targeting_completed"] == 0
+
+
+def test_partial_enqueue_is_reported_as_degraded():
+    from dataclasses import replace
+
+    class PartialRepo(_FakeDispatchRepo):
+        def enqueue_dispatch(self, key, log, inbox, registrations, now):
+            if log["uid"] == "u1":
+                raise TimeoutError()
+            return super().enqueue_dispatch(key, log, inbox, registrations, now)
+
+    hb = FakeHeartbeat()
+    history = _FakeHistory({"Lahore": (_city_risk("High"), _city_risk("Low"))})
+    second = replace(_user(), uid="u2", registrations=(Registration("u2", "second", 1, "test"),))
+    report, _ = dispatch_alerts.run_and_report(
+        history=history, directory=_FakeDirectory({"Lahore": [_user(), second]}),
+        sender=_FakeSender(), repository=PartialRepo(), heartbeat=hb,
+        cities=_DISPATCH_CITIES, now=_NOW,
+    )
+    assert report.status == "degraded" and report.counts == {"enqueue_failed": 1, "sent": 1}
+    assert report.metrics["eligible"] == 2 and report.metrics["queued"] == 1
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_retry_worker_distinguishes_empty_queue_from_read_failure(broken):
+    from app.jobs.alerting.delivery import DeliveryLimits, DeliveryWorker
+
+    class Repository(_FakeDispatchRepo):
+        def oldest_overdue_retry(self, now):
+            return 0
+
+        def due_deliveries(self, now, limit):
+            if broken:
+                raise TimeoutError()
+            return []
+
+    hb = FakeHeartbeat()
+    worker = DeliveryWorker(Repository(), _FakeSender(), DeliveryLimits())
+    report = dispatch_alerts.run_delivery_worker(worker, hb, 0)
+    assert report.job == "dispatch_alert_retries"
+    assert report.status == ("failed" if broken else "ok")
+    assert hb.docs[report.job]["metrics"] == {
+        "due_found": 0, "claimed": 0, "oldest_overdue_retry_seconds": 0,
+        **({"queue_read_failed": 1} if broken else {}),
+    }
 
 
 def test_weekly_report_writes_heartbeat() -> None:

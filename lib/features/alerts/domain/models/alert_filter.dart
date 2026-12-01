@@ -2,12 +2,8 @@ import 'user_alert.dart';
 
 /// The inbox's fixed filter set (Sprint 6A, S6A-06, Decision 1).
 ///
-/// Deliberately **not** a category taxonomy (Risk / Medication / System):
-/// every `userAlerts` document is risk-driven — the backend's dispatch engine
-/// is the only writer, and medication reminders are a separate, local-only
-/// notification system that never reaches this collection. Inventing
-/// Medication/System filters here would filter a fiction. The real, honest
-/// axes are risk level and read state.
+/// Risk severity and read-state filters sit alongside the notification
+/// category tabs. The inbox applies severity only to risk alerts.
 enum AlertFilter {
   all,
   unread,

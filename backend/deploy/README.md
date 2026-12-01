@@ -210,7 +210,7 @@ Before any deployment/scheduler mutation, read-only preflight checks require:
 - An existing reviewed digest-pinned Artifact Registry image in the configured region/project.
 - Existing, enabled `SA_JOBS` and `SA_SCHEDULER` accounts in that project.
 - Unconditional project bindings for `SA_JOBS`: `roles/datastore.user` and
-  `roles/firebasemessaging.admin`; `SA_SCHEDULER`: `roles/run.invoker` at the
+  `roles/firebasecloudmessaging.admin`; `SA_SCHEDULER`: `roles/run.invoker` at the
   project or already-existing job. For a first job creation, scheduler invoker
   access must already exist at project scope. Preflight conservatively rejects
   custom/inherited/conditional equivalents; those need a reviewed authorization
@@ -260,3 +260,12 @@ by offline tests.
 ## Module 8 deployment
 
 See [Module 8 deployment and recovery](../../docs/MODULE_8_FINALIZATION.md#deployment-and-recovery) for the dedicated HTTPS admin API, MFA cutover, rules and indexes, aggregation, model evidence and directory backfill.
+
+## Module 7 retry worker
+
+The retry job uses the regular dispatch image with a deliveries-only command,
+dedicated runtime identity and shared Firestore sending lease. From `backend`,
+run `python -m deploy.dispatch_alerts_control retry-plan` with the retry variables
+from `config.env.example` to validate the deployment plan offline. See the
+[Module 7 operations runbook](../../docs/MODULE_7_OPERATIONS.md) for staging,
+permissions, deployment ordering, recovery and measurement.

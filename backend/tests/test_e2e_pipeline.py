@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+from delivery_fakes import MemoryDeliveries
 from app.notification_registrations import Registration
 from app.jobs import compute_risk, dispatch_alerts
 from app.jobs.alerting.messaging import SendResult
@@ -47,7 +48,7 @@ _PREFS_ALL = {
 # --- The shared store: one object plays every Firestore seam in the loop ------
 
 
-class PipelineStore:
+class PipelineStore(MemoryDeliveries):
     """In-memory stand-in for Firestore, wired to BOTH jobs' seams:
 
     * ``compute_risk`` writes ``riskEstimates`` here via :meth:`upsert`;
@@ -56,6 +57,7 @@ class PipelineStore:
     """
 
     def __init__(self) -> None:
+        super().__init__()
         self.risk: dict[str, dict] = {}
         self.logs: dict[str, dict] = {}
         self.alerts: dict[tuple[str, str], dict] = {}

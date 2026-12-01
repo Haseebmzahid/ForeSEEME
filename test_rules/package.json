@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Firestore security-rule tests (emulator) for Sprint 4 collections.",
   "scripts": {
-    "test": "firebase emulators:exec --only firestore --project demo-foreseeme \"node firestore_rules.test.mjs\""
+    "test": "firebase emulators:exec --only firestore --project demo-foreseeme \"node --test --test-concurrency=1 firestore_rules.test.mjs alert_delivery_rules.test.mjs\""
   },
   "dependencies": {
     "@firebase/rules-unit-testing": "^4.0.1",

@@ -37,6 +37,44 @@ def test_attached_identity_without_json_key_is_valid():
     validate_config(config())
 
 
+def retry_config():
+    return {
+        **config(),
+        'SA_RETRY_JOBS': 'retry-jobs@foreseeme-83587.iam.gserviceaccount.com',
+        'DISPATCH_RETRY_RUNTIME_ROLE': 'riskRetryRuntime',
+        'DISPATCH_RETRY_JOB_NAME': 'retry-fixture',
+        'DISPATCH_RETRY_SCHEDULER_NAME': 'retry-scheduler-fixture',
+        'DISPATCH_RETRY_SCHEDULE': '* * * * *',
+        'DISPATCH_RETRY_TIME_ZONE': 'UTC',
+        'DISPATCH_RETRY_TIMEOUT': '150s',
+        'DISPATCH_RETRY_MEMORY': '512Mi',
+        'DISPATCH_RETRY_CPU': '1',
+    }
+
+
+def test_retry_plan_is_offline_and_uses_fenced_worker():
+    cloud = Mock(side_effect=AssertionError('No cloud access in a dry run'))
+    plan = Controller(retry_config(), retry=True, call=cloud).dry_run()
+    assert '--args=-m,app.jobs.dispatch_alerts,--deliveries-only,--watch-seconds,70' in plan['job']
+    assert {'--parallelism=1', '--tasks=1', '--max-retries=0', '--task-timeout=150s'} <= set(plan['job'])
+    assert '--schedule=* * * * *' in plan['scheduler']
+    assert '--max-retry-attempts=0' in plan['scheduler']
+    assert any(arg.startswith('--oauth-service-account-email=') for arg in plan['scheduler'])
+    assert plan['health'] == 'dispatch_alert_retries'
+    cloud.assert_not_called()
+
+
+@pytest.mark.parametrize('key,value', [
+    ('DISPATCH_RETRY_TIMEOUT', '90s'),
+    ('DISPATCH_RETRY_SCHEDULE', '*/5 * * * *'),
+    ('SA_RETRY_JOBS', config()['SA_SCHEDULER']),
+    ('DISPATCH_RETRY_JOB_NAME', config()['DISPATCH_ALERTS_JOB_NAME']),
+])
+def test_retry_plan_rejects_invalid_coordination_settings(key, value):
+    with pytest.raises(ValueError):
+        Controller({**retry_config(), key: value}, retry=True).dry_run()
+
+
 def prerequisites(fault=None, job_exists=False, job_invoker=False):
     e = config(); calls = []; db = Mock()
     def call(args):
@@ -57,7 +95,7 @@ def prerequisites(fault=None, job_exists=False, job_invoker=False):
         if args[:3] == ['run', 'jobs', 'list']:
             return json.dumps([{'metadata': {'name': e['DISPATCH_ALERTS_JOB_NAME']}}] if job_exists else [])
         if args[:2] == ['projects', 'get-iam-policy']:
-            roles = [('SA_JOBS', 'roles/datastore.user'), ('SA_JOBS', 'roles/firebasemessaging.admin')]
+            roles = [('SA_JOBS', 'roles/datastore.user'), ('SA_JOBS', 'roles/firebasecloudmessaging.admin')]
             if not job_invoker: roles.append(('SA_SCHEDULER', 'roles/run.invoker'))
             bindings = [dict(role=role, members=['serviceAccount:' + e[sa]]) for sa, role in roles if role != fault]
             if fault != 'scheduler_agent':
@@ -73,7 +111,7 @@ def prerequisites(fault=None, job_exists=False, job_invoker=False):
 
 
 @pytest.mark.parametrize('fault', ['project', 'cli_auth', 'adc', 'api', 'image', 'disabled_account',
-                                  'roles/datastore.user', 'roles/firebasemessaging.admin', 'roles/run.invoker',
+                                  'roles/datastore.user', 'roles/firebasecloudmessaging.admin', 'roles/run.invoker',
                                   'conditional', 'firestore_read', 'billing', 'project_state', 'scheduler_agent'])
 def test_missing_prerequisite_prevents_scheduler_mutation(fault):
     controller, calls, db = prerequisites(fault)
@@ -192,11 +230,45 @@ def report_fixture(counts=None):
                   total=sum(counts.values()), heartbeatWritten=True, startedAt=began.isoformat(), finishedAt=finished.isoformat())
     heartbeat = dict(job='dispatch_alerts', status='ok', ok=True, error=None, counts=counts,
                      total=signal['total'], startedAt=began, finishedAt=finished)
+    signal['metrics'] = heartbeat['metrics'] = {'targeting_completed': 1, 'targeting_failed': 0}
     return signal, heartbeat, started, now, 900
 
 
 def test_zero_sends_is_a_valid_success():
     assert assert_report(*report_fixture()) == {}
+
+
+@pytest.mark.parametrize('outcome', ['queued', 'retry_scheduled', 'enqueue_failed', 'failed'])
+def test_unresolved_or_failed_outcomes_cannot_pass_regardless_of_healthy_label(outcome):
+    with pytest.raises(ValueError, match='failed/degraded'):
+        assert_report(*report_fixture({'sent': 1, outcome: 1}))
+
+
+def test_targeting_failure_never_verifies_as_a_healthy_zero_send():
+    signal, heartbeat, *rest = report_fixture()
+    signal['metrics']['targeting_failed'] = 1
+    with pytest.raises(ValueError, match='failed/degraded'):
+        assert_report(signal, heartbeat, *rest)
+
+
+def test_regular_zero_send_requires_a_completed_targeting_read():
+    signal, heartbeat, *rest = report_fixture()
+    signal['metrics']['targeting_completed'] = 0
+    with pytest.raises(ValueError, match='failed/degraded'):
+        assert_report(signal, heartbeat, *rest)
+
+
+def test_retry_worker_proof_uses_a_different_job_and_metrics():
+    signal, heartbeat, *rest = report_fixture({'sent': 1, 'suppressed': 1})
+    for row in (signal, heartbeat):
+        row['job'] = 'dispatch_alert_retries'
+        row['metrics'] = {'due_found': 2, 'claimed': 2, 'oldest_overdue_retry_seconds': 8}
+    with pytest.raises(ValueError):
+        assert_report(signal, heartbeat, *rest)
+    assert assert_report(signal, heartbeat, *rest, job='dispatch_alert_retries') == signal['counts']
+    signal['status'] = 'failed'
+    with pytest.raises(ValueError, match='failed/degraded'):
+        assert_report(signal, heartbeat, *rest, job='dispatch_alert_retries')
 
 
 @pytest.mark.parametrize('fault', ['old_signal', 'old_heartbeat', 'failed', 'degraded', 'missing_heartbeat', 'counts', 'total', 'negative'])
@@ -251,6 +323,7 @@ def test_full_verification_uses_exact_execution_scoped_signal(fault):
             error=None, counts={}, total=0, heartbeatWritten=True, startedAt=began.isoformat(), finishedAt=finished.isoformat())
         run['heartbeat'] = dict(job='dispatch_alerts', status='ok', ok=True, error=None, counts={}, total=0,
                                 startedAt=began, finishedAt=finished - (timedelta(days=1) if fault == 'heartbeat' else timedelta()))
+        signal['metrics'] = run['heartbeat']['metrics'] = {'targeting_completed': 1, 'targeting_failed': 0}
         return json.dumps([{'jsonPayload': signal}] * (2 if fault == 'ambiguous_logs' else 1))
     db.collection.return_value.document.return_value.get.side_effect = lambda **kwargs: Mock(to_dict=lambda: run['heartbeat'])
     c = Controller(config(), call=call, clock=lambda: tick[0], sleep=lambda _: None, db_factory=lambda: db)

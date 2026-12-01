@@ -3,38 +3,43 @@
 Scheduled backend job (sibling of ``compute_risk``) that turns a city risk
 *transition* into a personalized, consented FCM alert with a **cited**
 recommendation, then audits the attempt (``alertDispatchLog``) and writes the
-in-app inbox doc (``userAlerts``) on success. Runs only on the backend via the
+in-app inbox doc (``userAlerts``) before delivery. Runs only on the backend via the
 firebase-admin service account; **Flutter never dispatches**.
 
-Implements the frozen Prompt-1 contract (``docs/alert_dispatch_design.md``):
-targeting predicate, the per-estimate idempotency key, and both schemas. The
-24h **throttle**, the idempotency *check*, and token **pruning** are Prompt 3 —
-this prompt establishes the engine and writes the audit log keyed by the
-deterministic id so those gates can build on it.
+The existing targeting predicate, per-estimate idempotency key, 24-hour
+throttle, and registration ownership checks apply to the Firestore outbox.
+See ``docs/alert_dispatch_design.md`` for worker scheduling and audit states.
 
-Run (sibling of compute_risk)::
+Cloud Run Job entry points::
 
-    FIRESTORE_EMULATOR_HOST=localhost:8080 python -m app.jobs.dispatch_alerts
-    FIREBASE_PROJECT_ID=foreseeme-83587 FIRESTORE_AUTH_MODE=attached python -m app.jobs.dispatch_alerts
+    python -m app.jobs.dispatch_alerts
+    python -m app.jobs.dispatch_alerts --deliveries-only --watch-seconds 70
 """
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from time import monotonic, perf_counter, sleep
 from typing import Protocol
 from uuid import uuid4
 
 from app.jobs import observability
 from app.jobs.alerting import recommendation_lookup, targeting, throttle
+from app.jobs.alerting.delivery import DeliveryLimits, DeliveryWorker, chunks, utc_now
+from app.jobs.alerting.firestore_deliveries import FirestoreDeliveries
+from app.jobs.alerting.worker_lease import LeaseLost, WorkerLease
 from app.jobs.alerting.messaging import (
     FcmSender,
-    FirebaseAdminFcmSender,
     PUSH_BODY,
     PUSH_TITLE,
     SendResult,
+    SingleAttemptFcmSender,
     build_inbox_copy,
 )
 from app.jobs.alerting.recommendation_lookup import Recommendation
@@ -46,6 +51,8 @@ from ml.pipelines import clean
 logger = logging.getLogger("foreseeme.jobs.dispatch_alerts")
 
 JOB_NAME = "dispatch_alerts"
+RETRY_JOB_NAME = "dispatch_alert_retries"
+REGULAR_LEASE_WAIT_SECONDS = 90
 COLLECTION_RISK = "riskEstimates"
 COLLECTION_LOG = "alertDispatchLog"
 COLLECTION_USER_ALERTS = "userAlerts"
@@ -102,6 +109,21 @@ class DispatchRepository(Protocol):
     def claim_dispatch(self, log_id: str, now: datetime) -> bool: ...
 
 
+class RiskDispatchRepository(DispatchRepository, Protocol):
+    def enqueue_dispatch(self, event_id, log, inbox, registrations, now) -> bool: ...
+    def skip_dispatch(self, event_id, body) -> bool: ...
+    def dispatch_statuses(self, ids): ...
+    def due_deliveries(self, now, limit): ...
+    def oldest_overdue_retry(self, now): ...
+    def claim_delivery(self, key, now): ...
+    def finish_delivery(self, key, attempt, result, now): ...
+    def start_retry(self, key, lease_id, now): ...
+    def resolve_delivery_registration(self, row): ...
+    def eligibility_rejection(self, row, registration) -> str | None: ...
+    def retry_is_throttled(self, row, now) -> bool: ...
+    def record_prune_failure(self, key): ...
+
+
 @dataclass
 class DispatchOutcome:
     uid: str
@@ -109,6 +131,17 @@ class DispatchOutcome:
     category: str
     status: str
     log_id: str | None = None
+    failed_deliveries: int = 0
+
+
+@dataclass
+class DispatchTimings:
+    targeting: float = 0
+    enqueue: float = 0
+    delivery: float = 0
+    metrics: Counter = field(default_factory=lambda: Counter(
+        targeting_completed=0, targeting_failed=0, eligible=0, queued=0,
+    ))
 
 
 # --- Orchestration ----------------------------------------------------------
@@ -119,135 +152,99 @@ def run(
     history: RiskHistoryProvider,
     directory: UserDirectory,
     sender: FcmSender,
-    repository: DispatchRepository,
+    repository: RiskDispatchRepository,
     cities: list[dict],
     now: datetime,
+    limits: DeliveryLimits = DeliveryLimits(),
+    clock=utc_now,
+    pace=None,
+    lease=None,
+    timings: DispatchTimings | None = None,
 ) -> list[DispatchOutcome]:
-    """Dispatch alerts for every qualifying (user, city) on a single run.
-
-    One city's failure never aborts the run; only users passing the targeting
-    predicate become send *attempts* (each audited; inbox on success).
-    """
-    outcomes: list[DispatchOutcome] = []
-    for city in cities:
-        name = city["name"]
-        try:
-            latest, previous = history.latest_two(name)
-        except Exception as exc:  # one city must not kill the run
-            logger.error(
-                "history_fetch_failed", extra={"city": name, "error": str(exc)}
-            )
-            continue
-
-        if latest is None or previous is None:
-            logger.info("city_skipped_insufficient_history", extra={"city": name})
-            continue
-        if not targeting.risk_rose(previous, latest):
-            logger.info(
-                "city_skipped_no_transition",
-                extra={"city": name, "level": latest.risk_level},
-            )
-            continue
-
-        try:
-            users = directory.users_in_city(name)
-        except Exception as exc:
-            logger.error(
-                "users_fetch_failed", extra={"city": name, "error": str(exc)}
-            )
-            continue
-
-        for user in users:
-            target = targeting.evaluate(user, latest, previous)
-            if target is None:
+    phases = timings if timings is not None else DispatchTimings()
+    outcomes = []
+    with ThreadPoolExecutor(max_workers=limits.concurrency) as pool:
+        for city in cities:
+            if lease is not None:
+                lease.check()
+            name = city["name"]
+            started = perf_counter()
+            try:
+                targets = _city_targets(name, history, directory)
+            except Exception as exc:
+                phases.metrics["targeting_failed"] += 1
+                logger.error("dispatch_targeting_failed",
+                             extra={"city": name, "errorType": type(exc).__name__})
                 continue
-            outcomes.append(
-                _dispatch(target, latest, user, sender, repository, now)
-            )
+            phases.targeting += perf_counter() - started
+            phases.metrics["targeting_completed"] += 1
+            phases.metrics["eligible"] += len(targets)
+            started = perf_counter()
+            for batch in chunks(targets, limits.batch_size):
+                if lease is not None:
+                    lease.check()
+                outcomes.extend(pool.map(lambda item: _enqueue_safely(item, repository, now), batch))
+            phases.enqueue += perf_counter() - started
 
+    started = perf_counter()
+    phases.metrics["queued"] = sum(o.status == "queued" for o in outcomes)
+    counts = DeliveryWorker(repository, sender, limits, clock=clock, pace=pace, lease=lease).drain(
+        metrics=phases.metrics
+    )
+    phases.metrics.update({f"delivery_{key}": count for key, count in counts.items()})
+    logger.info("risk_delivery_results", extra={"deliveryStates": dict(counts)})
+    queued = (outcome for outcome in outcomes if outcome.status == "queued")
+    for batch in chunks(queued, limits.batch_size):
+        ids = [outcome.log_id for outcome in batch]
+        recorded = repository.dispatch_statuses(ids)
+        for outcome in batch:
+            if record := recorded.get(outcome.log_id):
+                outcome.status = record["status"]
+                counts = record.get("deliveryCounts", {})
+                outcome.failed_deliveries = counts.get("failed", 0) + counts.get("token_invalid", 0)
+    phases.delivery += perf_counter() - started
     return outcomes
 
 
-def _dispatch(
-    target: Target,
-    latest: CityRisk,
-    user: TargetUser,
-    sender: FcmSender,
-    repository: DispatchRepository,
-    now: datetime,
-) -> DispatchOutcome:
-    log_id = dispatch_key(target.uid, latest.doc_id, target.category)
+def _city_targets(city, history, directory):
+    latest, previous = history.latest_two(city)
+    if latest is None or previous is None or not targeting.risk_rose(previous, latest):
+        return []
+    users = directory.users_in_city(city)
+    return [(target, latest, user) for user in users
+            if (target := targeting.evaluate(user, latest, previous)) is not None]
 
-    # Idempotency + 24h throttle gate (Prompt 3) — before any send.
+
+def _enqueue(target, latest, user, repository, now):
+    log_id = dispatch_key(target.uid, latest.doc_id, target.category)
+    outcome = DispatchOutcome(target.uid, target.city, target.category, "queued", log_id)
     decision = throttle.evaluate(
-        repository,
-        uid=target.uid,
-        category=target.category,
-        log_id=log_id,
-        now=now,
+        repository, uid=target.uid, category=target.category, log_id=log_id, now=now,
     )
     if decision is ThrottleDecision.SKIP_IDEMPOTENT:
-        # The estimate was already dispatched; leave the original log intact.
-        logger.info(
-            "skipped_idempotent", extra={"uid": target.uid, "log_id": log_id}
-        )
-        return DispatchOutcome(
-            target.uid, target.city, target.category, "skipped_idempotent", log_id
-        )
-    if decision is ThrottleDecision.SKIP_THROTTLED:
-        repository.write_dispatch_log(
-            log_id, _skip_log_body(target, latest, "skipped_throttled", now)
-        )
-        logger.info(
-            "skipped_throttled", extra={"uid": target.uid, "log_id": log_id}
-        )
-        return DispatchOutcome(
-            target.uid, target.city, target.category, "skipped_throttled", log_id
-        )
+        outcome.status = "skipped_idempotent"
+    elif decision is ThrottleDecision.SKIP_THROTTLED:
+        won = repository.skip_dispatch(log_id, _skip_log_body(target, latest, "skipped_throttled", now))
+        outcome.status = "skipped_throttled" if won else "skipped_idempotent"
+    else:
+        recommendation = recommendation_lookup.lookup(target.category, target.driver)
+        title, body = build_inbox_copy(target, recommendation)
+        inbox = _alert_body(target, latest, recommendation, title, body, now)
+        inbox["pushId"] = uuid4().hex
+        log = _log_body(target, latest, recommendation, SendResult("queued"), now)
+        if not repository.enqueue_dispatch(log_id, log, inbox, user.registrations, now):
+            outcome.status = "skipped_idempotent"
+    return outcome
 
-    # Concurrency gate (M7.4): `has_dispatch` above is a cheap, non-atomic
-    # pre-check; two overlapping runs could both pass it before either writes
-    # (see docs/dispatch_concurrency.md). `claim_dispatch` atomically
-    # create-if-absents the log doc — only the run that wins the claim may
-    # proceed to send. A loser treats this exactly like an idempotent skip.
-    if not repository.claim_dispatch(log_id, now):
-        logger.info(
-            "skipped_idempotent_claim_lost", extra={"uid": target.uid, "log_id": log_id}
-        )
-        return DispatchOutcome(
-            target.uid, target.city, target.category, "skipped_idempotent", log_id
-        )
 
-    recommendation = recommendation_lookup.lookup(target.category, target.driver)
-    title, body = build_inbox_copy(target, recommendation)
-    push_ref = uuid4().hex
-    result, counts = send_registered(user, push_ref, sender, repository)
-
-    repository.write_dispatch_log(
-        log_id, {**_log_body(target, latest, recommendation, result, now),
-                 "deliveryCounts": counts}
-    )
-    if result.status == "sent":
-        repository.write_user_alert(
-            target.uid,
-            log_id,
-            {**_alert_body(target, latest, recommendation, title, body, now),
-             "pushId": push_ref},
-        )
-
-    logger.info(
-        "dispatch_attempt",
-        extra={
-            "uid": target.uid,
-            "city": target.city,
-            "category": target.category,
-            "status": result.status,
-            "log_id": log_id,
-        },
-    )
-    return DispatchOutcome(
-        target.uid, target.city, target.category, result.status, log_id
-    )
+def _enqueue_safely(item, repository, now):
+    try:
+        return _enqueue(*item, repository, now)
+    except Exception as exc:
+        target, latest, _ = item
+        key = dispatch_key(target.uid, latest.doc_id, target.category)
+        logger.error("dispatch_enqueue_error", extra={"eventId": key, "errorType": type(exc).__name__})
+        return DispatchOutcome(target.uid, target.city, target.category, "enqueue_failed", key)
 
 
 def send_registered(
@@ -377,17 +374,24 @@ def _skip_log_body(
 # --- Observability: heartbeat + failure signal (Sprint 5, Prompt 12) --------
 
 
-def classify_run(outcomes: list[DispatchOutcome]) -> str:
+def classify_run(outcomes: list[DispatchOutcome], metrics: Counter) -> str:
     """Grade a dispatch run's health for the heartbeat/alert signal.
 
-    **Zero sends is normal, not a failure**: most runs have no risk transition, so
-    an empty run is expected (alerting on it would be pure noise — the risk the
-    prompt calls out). A run is only ``degraded`` when an FCM send actually failed
-    (``status == "failed"``); a crash before outcomes are produced is ``failed``
-    (handled in :func:`run_and_report`). Idempotent/throttled skips are healthy —
-    they are the spam-safety guard working.
+    Zero sends is healthy after successful targeting. An unread target set,
+    failed enqueue, unresolved delivery or failed send affects run health.
+    Idempotent, throttled and eligibility-suppressed outcomes are expected.
     """
-    if any(o.status == "failed" for o in outcomes):
+    if not metrics["targeting_completed"]:
+        return observability.STATUS_FAILED
+    if outcomes and all(o.status == "enqueue_failed" for o in outcomes):
+        return observability.STATUS_FAILED
+    if (any(metrics[key] for key in (
+        "targeting_failed", "delivery_storage_error", "delivery_undelivered",
+        "delivery_retry_scheduled", "delivery_token_invalid",
+    )) or any(
+        o.status in {"failed", "enqueue_failed", "queued", "retry_scheduled", "token_invalid"}
+        or o.failed_deliveries for o in outcomes
+    )):
         return observability.STATUS_DEGRADED
     return observability.STATUS_OK
 
@@ -397,10 +401,13 @@ def run_and_report(
     history: RiskHistoryProvider,
     directory: UserDirectory,
     sender: FcmSender,
-    repository: DispatchRepository,
+    repository: RiskDispatchRepository,
     heartbeat: observability.HeartbeatSink,
     cities: list[dict],
     now: datetime,
+    limits: DeliveryLimits = DeliveryLimits(),
+    lease=None,
+    pace=None,
 ) -> tuple[observability.RunReport, list[DispatchOutcome]]:
     """Run the dispatch job and emit its heartbeat + run-summary signal.
 
@@ -408,22 +415,28 @@ def run_and_report(
     heartbeat and re-raises so the process exits non-zero.
     """
     started_at = datetime.now(timezone.utc)
+    phases = DispatchTimings()
     try:
         outcomes = run(
             history=history, directory=directory, sender=sender,
-            repository=repository, cities=cities, now=now,
+            repository=repository, cities=cities, now=now, limits=limits, timings=phases,
+            lease=lease, pace=pace,
         )
-    except Exception:
+    except Exception as exc:
         report = observability.failed_report(
             JOB_NAME, started_at, datetime.now(timezone.utc),
-            "job_execution_failed",
+            "lease_lost" if isinstance(exc, LeaseLost) else "job_execution_failed",
         )
+        if isinstance(exc, LeaseLost):
+            phases.metrics["lease_lost"] += 1
+        report.metrics = dict(phases.metrics)
         observability.emit(report, sink=heartbeat, logger=logger)
         raise
 
     report = observability.RunReport(
-        JOB_NAME, classify_run(outcomes), started_at, datetime.now(timezone.utc),
+        JOB_NAME, classify_run(outcomes, phases.metrics), started_at, datetime.now(timezone.utc),
         counts=observability.count_by_status(outcomes),
+        metrics=dict(phases.metrics),
     )
     observability.emit(report, sink=heartbeat, logger=logger)
     return report, outcomes
@@ -499,49 +512,86 @@ class FirestoreRiskHistoryProvider:
 
 
 class FirestoreUserDirectory:
-    """Enumerates ``users`` (preferences) joined with each user's profile
-    (``users/{uid}/profile/{uid}`` — city and condition selections)."""
+    """Join the existing profile and registration sources in bounded windows."""
 
-    def __init__(self, db) -> None:
+    def __init__(self, db, limits: DeliveryLimits = DeliveryLimits()) -> None:
         self._db = db
         self._registrations = RegistrationStore(db)
+        self._limits = limits
 
     def users_in_city(self, city: str) -> list[TargetUser]:
-        users: list[TargetUser] = []
-        for user_doc in self._db.collection("users").stream():
-            data = user_doc.to_dict() or {}
-            profile_snap = (
-                self._db.collection("users")
-                .document(user_doc.id)
-                .collection("profile")
-                .document(user_doc.id)
-                .get()
-            )
-            if not profile_snap.exists:
-                continue
-            profile = profile_snap.to_dict() or {}
-            if profile.get("city") != city:
-                continue
-            users.append(
-                TargetUser(
-                    uid=user_doc.id,
-                    city=city,
-                    conditions=tuple(profile.get("chronicConditions") or []),
-                    custom_conditions=tuple(profile.get("customConditions") or []),
-                    registrations=self._registrations.for_user(user_doc.id),
-                    preferences=data.get("notificationPreferences") or {},
-                )
-            )
+        users = []
+        with ThreadPoolExecutor(max_workers=self._limits.concurrency) as pool:
+            for batch in chunks(self._db.collection("users").stream(), self._limits.batch_size):
+                users.extend(user for user in pool.map(
+                    lambda doc: self._user_in_city(doc, city), batch
+                ) if user is not None)
         return users
 
+    def _profile(self, uid):
+        profile_snap = (self._db.collection("users").document(uid)
+                        .collection("profile").document(uid).get(timeout=5))
+        return profile_snap.to_dict() or {}
 
-class FirestoreDispatchRepository:
-    """Idempotent ``set`` writes (keyed by the deterministic ids) for the audit
-    log + inbox."""
+    @staticmethod
+    def _target_user(user_doc, profile, registrations):
+        return TargetUser(
+            uid=user_doc.id, city=profile.get("city"), conditions=tuple(profile.get("chronicConditions") or []),
+            custom_conditions=tuple(profile.get("customConditions") or []),
+            registrations=registrations,
+            preferences=(user_doc.to_dict() or {}).get("notificationPreferences") or {},
+        )
 
-    def __init__(self, db) -> None:
-        self._db = db
-        self._registrations = RegistrationStore(db)
+    def _user_in_city(self, user_doc, city):
+        profile = self._profile(user_doc.id)
+        if profile.get("city") != city:
+            return None
+        return self._target_user(user_doc, profile, self._registrations.for_user(user_doc.id))
+
+    def current_user(self, registration):
+        uid = registration.uid
+        user_doc = self._db.collection("users").document(uid).get(timeout=5)
+        if not user_doc.exists:
+            return None
+        return self._target_user(user_doc, self._profile(uid), (registration,))
+
+
+def eligibility_rejection(event, user, latest, previous):
+    if latest is None or previous is None or (
+        latest.doc_id,
+        latest.risk_level,
+        latest.disease,
+    ) != (event["riskEstimateId"], event["riskLevel"], event["disease"]):
+        return "risk_event_no_longer_current"
+    if user is None:
+        return "account_no_longer_available"
+    if user.city != event["city"]:
+        return "recipient_city_changed"
+    target = targeting.evaluate(user, latest, previous)
+    if target is not None and target.category == event["category"]:
+        return None
+    if not targeting.risk_rose(previous, latest):
+        return "risk_transition_no_longer_valid"
+    if not targeting.severity_enabled(latest.risk_level, user.preferences):
+        return "recipient_severity_disabled"
+    category = event["category"]
+    if category not in targeting.user_categories(user.conditions):
+        return "recipient_vulnerability_changed"
+    if not (user.preferences.get("conditions") or {}).get(category):
+        return "recipient_category_disabled"
+    return "recipient_target_changed"
+
+
+class FirestoreDispatchRepository(FirestoreDeliveries):
+    """Risk outbox plus the existing weekly report and throttle contracts."""
+
+    def eligibility_rejection(self, row, registration):
+        event = self._event(row["eventId"]).get(timeout=5).to_dict()
+        if event is None:
+            raise ValueError("Delivery event is missing")
+        latest, previous = FirestoreRiskHistoryProvider(self._db).latest_two(event["city"])
+        user = FirestoreUserDirectory(self._db).current_user(registration)
+        return eligibility_rejection(event, user, latest, previous)
 
     def write_dispatch_log(self, log_id: str, body: dict) -> None:
         self._db.collection(COLLECTION_LOG).document(log_id).set(body)
@@ -559,6 +609,7 @@ class FirestoreDispatchRepository:
         return self._db.collection(COLLECTION_LOG).document(log_id).get().exists
 
     def recently_sent(self, uid: str, category: str, since: datetime) -> bool:
+        from firebase_admin import firestore
         from google.cloud.firestore_v1.base_query import FieldFilter
 
         # Needs the composite index (uid, category, status, createdAt) in
@@ -569,6 +620,7 @@ class FirestoreDispatchRepository:
             .where(filter=FieldFilter("category", "==", category))
             .where(filter=FieldFilter("status", "==", "sent"))
             .where(filter=FieldFilter("createdAt", ">=", since))
+            .order_by("createdAt", direction=firestore.Query.DESCENDING)
             .limit(1)
             .get()
         )
@@ -611,27 +663,151 @@ def init_firestore():
     return get_firestore_client()
 
 
+def run_delivery_worker(worker, heartbeat, watch_seconds):
+    started = utc_now()
+    deadline = monotonic() + watch_seconds
+    counts = Counter()
+    metrics = Counter(due_found=0, claimed=0, oldest_overdue_retry_seconds=0)
+    status = observability.STATUS_OK
+    error = None
+    try:
+        while True:
+            metrics["oldest_overdue_retry_seconds"] = max(
+                metrics["oldest_overdue_retry_seconds"],
+                worker.repository.oldest_overdue_retry(worker.clock()),
+            )
+            worker.drain(
+                metrics=metrics,
+                outcomes=counts,
+                can_take_page=(lambda: monotonic() < deadline) if watch_seconds else None,
+            )
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(2, remaining))
+    except LeaseLost:
+        metrics["lease_lost"] += 1
+        status = observability.STATUS_FAILED
+        error = "lease_lost"
+    except Exception as exc:
+        logger.error("delivery_worker_queue_failed",
+                     extra={"errorType": type(exc).__name__})
+        metrics["queue_read_failed"] += 1
+        status = observability.STATUS_FAILED
+        error = "queue_unavailable"
+    if status == observability.STATUS_OK and (
+        counts["storage_error"] or counts["undelivered"] or counts["token_invalid"]
+        or counts["retry_scheduled"]
+    ):
+        status = observability.STATUS_DEGRADED
+    report = observability.RunReport(
+        RETRY_JOB_NAME, status, started, utc_now(),
+        counts={key: counts[key] for key in (
+            "sent", "retry_scheduled", "undelivered", "suppressed", "token_invalid",
+            "stale", "storage_error",
+        )},
+        metrics=dict(metrics),
+        error=error,
+    )
+    observability.emit(report, sink=heartbeat, logger=logger)
+    return report
+
+
 # --- Entry point ------------------------------------------------------------
 
 
 def main() -> int:
+    from firebase_admin import get_app
     from app.logging_config import configure_logging
+
+    parser = argparse.ArgumentParser(description="Stage risk alerts or process their Firestore outbox")
+    parser.add_argument("--deliveries-only", action="store_true")
+    parser.add_argument("--watch-seconds", type=int, default=0)
+    args = parser.parse_args()
+    if not 0 <= args.watch_seconds <= 300 or (args.watch_seconds and not args.deliveries_only):
+        parser.error("--watch-seconds requires --deliveries-only and a value between 0 and 300")
+    if os.getenv("FIRESTORE_EMULATOR_HOST"):
+        parser.error("Live FCM is disabled for Firestore emulator runs. Inject a fake sender in tests.")
 
     configure_logging(os.getenv("LOG_LEVEL", "INFO"))
     db = init_firestore()
+    lease = WorkerLease(db)
+    heartbeat = observability.FirestoreHeartbeatSink(db)
+    job = RETRY_JOB_NAME if args.deliveries_only else JOB_NAME
+    started = utc_now()
+    try:
+        acquired = lease.acquire()
+        if not args.deliveries_only and not acquired:
+            # Give a running retry poll time to drain before the regular
+            # dispatch misses an entire scheduled risk event.
+            deadline = monotonic() + REGULAR_LEASE_WAIT_SECONDS
+            while not acquired and monotonic() < deadline:
+                sleep(1)
+                acquired = lease.acquire()
+    except Exception:
+        report = observability.failed_report(job, started, utc_now(), "lease_acquisition_failed")
+        report.metrics = {"lease_acquisition_failed": 1}
+        observability.emit(report, sink=heartbeat, logger=logger)
+        raise
+    if not acquired:
+        # An overlap is logged without replacing the active worker's heartbeat.
+        logger.info("risk_dispatch_overlap", extra={"job": job, "status": "skipped_overlap"})
+        return 2
+    logger.info("risk_dispatch_lease_acquired", extra={"job": job, "generation": lease.generation})
+    try:
+        return run_with_lease(db, args, lease, heartbeat, get_app)
+    finally:
+        try:
+            lease.release()
+        except Exception:
+            logger.warning("risk_dispatch_lease_release_failed")
+
+
+def run_with_lease(db, args, lease, heartbeat, get_app):
+    limits = DeliveryLimits.from_env()
+    repository = FirestoreDispatchRepository(db, lease)
+    from app.jobs.alerting.delivery import Pacer
+
+    pace = Pacer(limits.requests_per_second)
+
+    def before_request():
+        lease.check()
+        pace()
+        lease.check_send_window()
+
+    sender = SingleAttemptFcmSender(get_app(), before_request=before_request)
+    try:
+        return report_dispatch(db, args, lease, heartbeat, repository, sender, limits)
+    finally:
+        logger.info("risk_dispatch_sending_window", extra={
+            "generation": lease.generation, "requestStarts": pace.total,
+            "peakStartsPerSecond": pace.peak, "limitPerSecond": limits.requests_per_second,
+        })
+
+
+def report_dispatch(db, args, lease, heartbeat, repository, sender, limits):
+    if args.deliveries_only:
+        report = run_delivery_worker(
+            DeliveryWorker(repository, sender, limits, lease=lease, pace=lease.check_send_window),
+            heartbeat,
+            args.watch_seconds,
+        )
+        return 0 if report.ok else 1
+
     report, outcomes = run_and_report(
         history=FirestoreRiskHistoryProvider(db),
-        directory=FirestoreUserDirectory(db),
-        sender=FirebaseAdminFcmSender(),
-        repository=FirestoreDispatchRepository(db),
-        heartbeat=observability.FirestoreHeartbeatSink(db),
+        directory=FirestoreUserDirectory(db, limits),
+        sender=sender,
+        repository=repository,
+        limits=limits,
+        heartbeat=heartbeat,
+        lease=lease,
+        pace=lease.check_send_window,
         cities=clean.load_cities(),
         now=datetime.now(timezone.utc),
     )
 
     sent = sum(1 for o in outcomes if o.status == "sent")
-    for o in outcomes:
-        print(f"  {o.city:11} {o.uid:28} {o.category:14} {o.status}")
     print(f"done: {sent}/{len(outcomes)} alerts sent [{report.status}]")
     return 1 if report.status == observability.STATUS_FAILED else 0
 

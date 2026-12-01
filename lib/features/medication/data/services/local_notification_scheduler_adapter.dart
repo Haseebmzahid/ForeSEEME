@@ -1,4 +1,5 @@
 import 'package:fyp_foreseeme/core/services/local_notification_service.dart';
+import 'package:fyp_foreseeme/features/alerts/data/repositories/local_reminder_inbox.dart';
 import 'package:fyp_foreseeme/features/medication/domain/models/notification_content.dart';
 import 'package:fyp_foreseeme/features/medication/domain/services/notification_scheduler.dart';
 import 'medication_schedule_ledger.dart';
@@ -24,13 +25,21 @@ class LocalNotificationSchedulerAdapter
     required int notificationId,
     required NotificationContent content,
     required DateTime time,
-  }) {
-    return LocalNotificationService.scheduleDailyWithContent(
+  }) async {
+    final startedAt = DateTime.now();
+    await LocalNotificationService.scheduleDailyWithContent(
       notificationId: notificationId,
       title: content.title,
       body: content.body,
       scheduledTime: time,
       payload: content.payload,
+    );
+    await _record(
+      () => LocalReminderInbox.instance.register(
+        id: notificationId,
+        payload: content.payload,
+        startedAt: startedAt,
+      ),
     );
   }
 
@@ -39,14 +48,24 @@ class LocalNotificationSchedulerAdapter
     required int notificationId,
     required NotificationContent content,
     required DateTime time,
-  }) {
-    return LocalNotificationService.scheduleOnce(
+  }) async {
+    final startedAt = DateTime.now();
+    await LocalNotificationService.scheduleOnce(
       notificationId: notificationId,
       title: content.title,
       body: content.body,
       scheduledTime: time,
       payload: content.payload,
     );
+    if (time.isAfter(startedAt)) {
+      await _record(
+        () => LocalReminderInbox.instance.register(
+          id: notificationId,
+          payload: content.payload,
+          startedAt: startedAt,
+        ),
+      );
+    }
   }
 
   @override
@@ -58,16 +77,39 @@ class LocalNotificationSchedulerAdapter
       await SharedPreferences.getInstance(),
       content.identity ?? 'celebration:$notificationId:${content.payload}',
     );
-    return LocalNotificationService.showNow(
+    final startedAt = DateTime.now();
+    await LocalNotificationService.showNow(
       notificationId: id,
       title: content.title,
       body: content.body,
       payload: content.payload,
     );
+    final identity = content.identity;
+    if (identity != null) {
+      await _record(
+        () => LocalReminderInbox.instance.register(
+          id: id,
+          payload: content.payload,
+          immediateIdentity: identity,
+          startedAt: startedAt,
+        ),
+      );
+    }
   }
 
   @override
-  Future<void> cancel(int notificationId) {
-    return LocalNotificationService.cancelNotification(notificationId);
+  Future<void> cancel(int notificationId) async {
+    await LocalNotificationService.cancelNotification(notificationId);
+    await _record(
+      () => LocalReminderInbox.instance.cancel(notificationId, DateTime.now()),
+    );
+  }
+
+  Future<void> _record(Future<void> Function() operation) async {
+    try {
+      await operation();
+    } catch (_) {
+      // An inbox storage failure must not affect alarms or dose actions.
+    }
   }
 }

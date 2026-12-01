@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -12,22 +15,18 @@ import 'package:fyp_foreseeme/core/widgets/error_state.dart';
 import 'package:fyp_foreseeme/core/widgets/medical_disclaimer.dart';
 import 'package:fyp_foreseeme/core/widgets/offline_state.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/models/alert_filter.dart';
+import 'package:fyp_foreseeme/features/alerts/domain/models/inbox_notification.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/models/notification_preferences.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/models/user_alert.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/services/alert_analytics.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/alerts_providers.dart';
+import 'package:fyp_foreseeme/features/alerts/presentation/notification_inbox_providers.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/services/alert_deep_link_router.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/services/alert_grouping.dart';
 import 'package:fyp_foreseeme/features/risk/domain/models/risk_estimate_model.dart';
 import 'package:fyp_foreseeme/features/risk/presentation/widgets/risk_visuals.dart';
 
-/// Alert inbox / history (Sprint 4, Prompt 5).
-///
-/// Reads the user-scoped `userAlerts` stream and shows delivered alerts newest
-/// first, with unread emphasis. Tapping an alert marks it read (persisted) and
-/// opens its deep link when it points at a known in-app route. Pure
-/// presentation: it only watches Riverpod providers (GOLDEN_RULES rule 1) — no
-/// Firebase, no dispatch logic (that lives in the backend engine).
+/// The authenticated notification inbox, with one view of remote and local history.
 class AlertInboxScreen extends ConsumerStatefulWidget {
   const AlertInboxScreen({super.key});
 
@@ -36,136 +35,266 @@ class AlertInboxScreen extends ConsumerStatefulWidget {
 }
 
 class _AlertInboxScreenState extends ConsumerState<AlertInboxScreen> {
-  // Filter selection is pure UI state — a plain field on the widget's State,
-  // mirroring DailyCheckInScreen's _selectedDate rather than introducing this
-  // codebase's first StateProvider (Sprint 6A, S6A-06).
+  InboxCategory _category = InboxCategory.all;
   AlertFilter _selectedFilter = AlertFilter.all;
-
-  // Latches true the first time the list renders real tiles, so the entrance
-  // stagger plays once per screen open — never again on a filter change or a
-  // new alert streaming in (Sprint 6A, S6A-07). A fresh screen push creates a
-  // fresh State, so re-opening the inbox does get a fresh reveal.
   bool _hasRevealedOnce = false;
+  List<String>? _entranceIds;
+  late final Timer _clockTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    ref.listenManual(inboxUidProvider, (_, uid) {
+      if (uid != null) _capture(uid);
+    }, fireImmediately: true);
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      final uid = ref.read(inboxUidProvider);
+      if (uid != null) _capture(uid);
+      setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _clockTimer.cancel();
+    super.dispose();
+  }
+
+  void _capture(String uid) {
+    unawaited(
+      ref
+          .read(notificationInboxCommandsProvider)
+          .capture(uid)
+          .catchError((Object _) {}),
+    );
+  }
+
+  bool _matchesFilter(InboxNotification item) {
+    if (_category == InboxCategory.reminders) return true;
+    if (_selectedFilter == AlertFilter.all) return true;
+    if (_selectedFilter == AlertFilter.unread) return !item.read;
+    final alert = item.alert;
+    return item.type == InboxType.riskAlert &&
+        alert != null &&
+        _selectedFilter.matches(alert);
+  }
+
+  void _open(String uid, InboxNotification item) {
+    final commands = ref.read(notificationInboxCommandsProvider);
+    if (ref.read(inboxUidProvider) != uid) return;
+    final markRead = commands.markRead(uid, item).catchError((Object _) {
+      if (mounted && ref.read(inboxUidProvider) == uid) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Couldn’t mark this notification as read.'),
+          ),
+        );
+      }
+    });
+    unawaited(markRead);
+    final route = item.route;
+    if (!mounted || ref.read(inboxUidProvider) != uid || route == null) return;
+    final router = GoRouter.maybeOf(context);
+    if (router == null) return;
+    if (item.alert != null) {
+      ref
+          .read(alertAnalyticsProvider)
+          .logAlertOpened(route: route, source: AlertOpenSource.inbox);
+    }
+    if (item.alert == null ||
+        AlertDeepLinkRouter.shellBranchRoutes.contains(route)) {
+      router.go(route);
+    } else {
+      unawaited(router.push<void>(route));
+    }
+  }
+
+  Future<void> _markAllRead(String uid, {required bool includeLocal}) async {
+    try {
+      await ref
+          .read(notificationInboxCommandsProvider)
+          .markAllRead(uid, includeLocal: includeLocal);
+      if (mounted && ref.read(inboxUidProvider) == uid) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('All alerts marked as read')),
+        );
+      }
+    } catch (_) {
+      if (mounted && ref.read(inboxUidProvider) == uid) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Couldn’t mark every notification as read.'),
+          ),
+        );
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final palette = context.fsmPalette;
-    final async = ref.watch(userAlertsStreamProvider);
-    final unreadCount = ref.watch(unreadAlertCountProvider);
+    final inbox = ref.watch(notificationInboxProvider);
+    final uid = inbox.uid;
+    final now = ref.watch(inboxClockProvider)();
+    final items = inbox.items
+        .where(_category.includes)
+        .where(_matchesFilter)
+        .toList();
+    final showFilters =
+        _category != InboxCategory.reminders &&
+        inbox.items.any(_category.includes);
+    final ids = items.map((item) => item.id).toList();
+    if (items.isNotEmpty && !_hasRevealedOnce) {
+      _entranceIds = ids;
+      _hasRevealedOnce = true;
+    } else if (!listEquals(_entranceIds, ids)) {
+      _entranceIds = null;
+    }
+    final animateEntrance = _entranceIds != null;
 
-    return Scaffold(
-      backgroundColor: palette.background,
-      appBar: AppBar(
+    return DefaultTabController(
+      length: InboxCategory.values.length,
+      child: Scaffold(
         backgroundColor: palette.background,
-        elevation: 0,
-        foregroundColor: palette.textPrimary,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded),
-          tooltip: 'Back',
-          onPressed: () => context.pop(),
-        ),
-        title: Text('Alerts', style: context.fsmText.titleLarge),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.done_all_rounded),
-            tooltip: 'Mark all read',
-            // Disabled (not hidden) at zero unread: a stable, always-present
-            // control is easier to reason about — and to find with a screen
-            // reader — than one that appears/disappears (Sprint 6A, S6A-03).
-            onPressed: unreadCount == 0
-                ? null
-                : () async {
-                    await ref.read(markAllAlertsReadProvider)();
-                    if (!context.mounted) return;
-                    // Inherits the design system's snackBarTheme.
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('All alerts marked as read'),
-                      ),
-                    );
-                  },
+        appBar: AppBar(
+          backgroundColor: palette.background,
+          elevation: 0,
+          foregroundColor: palette.textPrimary,
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_rounded),
+            tooltip: 'Back',
+            onPressed: () => context.pop(),
           ),
-        ],
-      ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: AppMotion.stateSwitcher(
-                context,
-                async.when(
-                  loading: () => const BrandLoading(),
-          error: (error, _) => isOfflineError(error)
-              ? OfflineState(
-                  onRetry: () => ref.invalidate(userAlertsStreamProvider),
-                )
-              : ErrorState(
-                  title: "Couldn't load alerts",
-                  explanation:
-                      'Something went wrong loading your alerts. Please try '
-                      'again.',
-                  onRetry: () => ref.invalidate(userAlertsStreamProvider),
-                  detail: '$error',
-                ),
-          data: (alerts) {
-            if (alerts.isEmpty) {
-              // True empty: nothing to filter, so no chip row either.
-              return const EmptyState(
-                icon: Icons.notifications_none_rounded,
-                title: 'No alerts yet',
-                description:
-                    'When risk rises in your city, your alerts will appear '
-                    'here so you can review them anytime.',
-              );
-            }
-            // Captured before the flip, so only *this* build — the first one
-            // to render real tiles — gets the entrance stagger.
-            final animateEntrance = !_hasRevealedOnce;
-            _hasRevealedOnce = true;
-            final filtered = alerts
-                .where(_selectedFilter.matches)
-                .toList(growable: false);
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                  child: _FilterChipRow(
-                    selected: _selectedFilter,
-                    onSelected: (filter) =>
-                        setState(() => _selectedFilter = filter),
-                  ),
-                ),
-                Expanded(
-                  child: filtered.isEmpty
-                      ? const EmptyState(
-                          icon: Icons.filter_alt_off_rounded,
-                          title: 'No alerts match this filter',
-                          description:
-                              'Try a different filter, or choose "All" to '
-                              'see everything.',
-                        )
-                      : _AlertList(
-                          alerts: filtered,
-                          animateEntrance: animateEntrance,
-                        ),
-                ),
-              ],
-            );
-          },
-                ),
-              ),
-            ),
-            // Alerts carry health guidance, so the non-diagnostic framing is
-            // pinned below the list — present in every state, including empty.
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 4, 20, 16),
-              child: MedicalDisclaimer.banner(),
+          title: Text('Notifications', style: context.fsmText.titleLarge),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.done_all_rounded),
+              tooltip: 'Mark all read',
+              onPressed: uid != null && inbox.items.any((item) => !item.read)
+                  ? () => _markAllRead(
+                      uid,
+                      includeLocal: inbox.items.any(
+                        (item) => item.alert == null && !item.read,
+                      ),
+                    )
+                  : null,
             ),
           ],
         ),
+        body: SafeArea(
+          child: Column(
+            children: [
+              TabBar(
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                onTap: (index) => setState(() {
+                  _category = InboxCategory.values[index];
+                  _entranceIds = null;
+                }),
+                tabs: [
+                  for (final category in InboxCategory.values)
+                    Tab(text: category.label),
+                ],
+              ),
+              if (showFilters)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                  child: _FilterChipRow(
+                    selected: _selectedFilter,
+                    onSelected: (filter) => setState(() {
+                      _selectedFilter = filter;
+                      _entranceIds = null;
+                    }),
+                  ),
+                ),
+              if (inbox.error != null && inbox.items.isNotEmpty && uid != null)
+                TextButton(
+                  onPressed: () =>
+                      ref.read(notificationInboxCommandsProvider).refresh(uid),
+                  child: const Text('Some notifications couldn’t load. Retry'),
+                ),
+              Expanded(
+                child: KeyedSubtree(
+                  key: ValueKey(uid),
+                  child: AppMotion.stateSwitcher(
+                    context,
+                    _content(inbox, items, now, animateEntrance),
+                  ),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, 16),
+                child: MedicalDisclaimer.banner(),
+              ),
+            ],
+          ),
+        ),
       ),
     );
+  }
+
+  Widget _content(
+    NotificationInbox inbox,
+    List<InboxNotification> items,
+    DateTime now,
+    bool animate,
+  ) {
+    final uid = inbox.uid;
+    if (items.isNotEmpty && uid != null) {
+      return _AlertList(
+        key: ValueKey(uid),
+        items: items,
+        now: now,
+        animateEntrance: animate,
+        onOpen: (item) => _open(uid, item),
+      );
+    }
+    // A different account's outgoing list must never animate under the new
+    // session. This method is only used by the account-keyed switcher below.
+    if (inbox.loading) return const BrandLoading();
+    final error = inbox.error;
+    if (error != null && inbox.items.isEmpty) {
+      void retry() {
+        if (uid != null) {
+          ref.read(notificationInboxCommandsProvider).refresh(uid);
+        }
+      }
+
+      return isOfflineError(error)
+          ? OfflineState(onRetry: retry)
+          : ErrorState(
+              title: "Couldn't load alerts",
+              explanation: 'Please try again.',
+              onRetry: retry,
+            );
+    }
+    if (_category != InboxCategory.reminders &&
+        inbox.items.any(_category.includes)) {
+      return const EmptyState(
+        icon: Icons.filter_alt_off_rounded,
+        title: 'No alerts match this filter',
+        description: 'Try a different filter to see more notifications.',
+      );
+    }
+    return switch (_category) {
+      InboxCategory.reminders => const EmptyState(
+        icon: Icons.medication_outlined,
+        title: 'No reminders yet',
+        description:
+            'Medication reminders appear here after this device receives them.',
+      ),
+      InboxCategory.alerts => const EmptyState(
+        icon: Icons.notifications_none_rounded,
+        title: 'No alerts yet',
+        description: 'Alerts about risk in your city will appear here.',
+      ),
+      InboxCategory.all => const EmptyState(
+        icon: Icons.notifications_none_rounded,
+        title: 'No alerts yet',
+        description:
+            'Your alerts, reminders, and weekly reports will appear here.',
+      ),
+    };
   }
 }
 
@@ -180,21 +309,20 @@ class _FilterChipRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 48,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.zero,
-        itemCount: AlertFilter.values.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final filter = AlertFilter.values[index];
-          return _FilterChip(
-            label: filter.label,
-            selected: filter == selected,
-            onTap: () => onSelected(filter),
-          );
-        },
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (final filter in AlertFilter.values)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: _FilterChip(
+                label: filter == AlertFilter.all ? 'Any level' : filter.label,
+                selected: filter == selected,
+                onTap: () => onSelected(filter),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -218,6 +346,7 @@ class _FilterChip extends StatelessWidget {
       button: true,
       selected: selected,
       label: '$label filter',
+      onTap: onTap,
       child: ExcludeSemantics(
         child: Material(
           color: Colors.transparent,
@@ -226,6 +355,7 @@ class _FilterChip extends StatelessWidget {
             borderRadius: BorderRadius.circular(ForeSeeMeRadius.lg),
             child: Container(
               alignment: Alignment.center,
+              constraints: const BoxConstraints(minHeight: 48),
               padding: const EdgeInsets.symmetric(horizontal: 16),
               decoration: BoxDecoration(
                 color: selected
@@ -253,83 +383,42 @@ class _FilterChip extends StatelessWidget {
   }
 }
 
-class _AlertList extends ConsumerWidget {
-  final List<UserAlertModel> alerts;
+class _AlertList extends StatelessWidget {
+  const _AlertList({
+    super.key,
+    required this.items,
+    required this.now,
+    required this.animateEntrance,
+    required this.onOpen,
+  });
 
-  /// Whether this build should play the staggered entrance (Sprint 6A,
-  /// S6A-07) — true only for the screen's first real render; the caller
-  /// latches this so it never repeats on a filter change or a new alert
-  /// streaming in.
+  final List<InboxNotification> items;
+  final DateTime now;
   final bool animateEntrance;
-
-  const _AlertList({required this.alerts, required this.animateEntrance});
-
-  /// Wraps [child] in [AppReveal] when [animateEntrance] is set; otherwise
-  /// returns it unwrapped, so a non-first render never re-mounts the reveal
-  /// machinery at all.
-  Widget _reveal(int index, Widget child) {
-    if (!animateEntrance) return child;
-    return AppReveal(delayMs: (index * 30).clamp(0, 300), child: child);
-  }
+  final ValueChanged<InboxNotification> onOpen;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // Grouped once per build from the already-loaded, already-newest-first
-    // stream value — no new provider (Sprint 6A, S6A-05). Headers scroll with
-    // the content rather than pinning: at this data scale (≤50 alerts, per
-    // the existing query cap) true sticky-pinned headers are complexity this
-    // milestone doesn't need.
-    final groups = groupAlertsByDate(alerts, now: DateTime.now());
-    final items = <Widget>[];
-    var index = 0;
-    for (final group in groups) {
-      items.add(_reveal(index++, _DateHeader(text: group.header)));
-      for (final alert in group.alerts) {
-        items.add(
-          _reveal(
-            index++,
-            Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: _AlertTile(
-                alert: alert,
-                onTap: () async {
-                  // Mark read first (persists), then follow the deep link if
-                  // it is a known in-app route (reuses the Prompt 4 router's
-                  // whitelist).
-                  await ref.read(markAlertReadProvider)(alert.id);
-                  final route = alert.deepLink;
-                  if (AlertDeepLinkRouter.knownRoutes.contains(route)) {
-                    // Engagement hook (Prompt 9): record the inbox open.
-                    ref
-                        .read(alertAnalyticsProvider)
-                        .logAlertOpened(
-                          route: route,
-                          source: AlertOpenSource.inbox,
-                        );
-                    if (context.mounted) {
-                      // Bottom-nav tabs (e.g. Resources) are branches of the
-                      // root StatefulShellRoute and must be reached with
-                      // go(), not push() — see
-                      // AlertDeepLinkRouter.shellBranchRoutes.
-                      if (AlertDeepLinkRouter.shellBranchRoutes.contains(route)) {
-                        context.go(route);
-                      } else {
-                        context.push(route);
-                      }
-                    }
-                  }
-                },
-              ),
-            ),
-          ),
-        );
-      }
+  Widget build(BuildContext context) {
+    final rows = <Widget>[];
+    String? priorHeader;
+    for (final item in items) {
+      final header = inboxDateHeading(item.timestamp, now: now);
+      if (header != priorHeader) rows.add(_DateHeader(text: header));
+      priorHeader = header;
+      rows.add(
+        Padding(
+          key: ValueKey(item.id),
+          padding: const EdgeInsets.only(bottom: 12),
+          child: _AlertTile(item: item, now: now, onTap: () => onOpen(item)),
+        ),
+      );
     }
-
     return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
-      itemCount: items.length,
-      itemBuilder: (context, index) => items[index],
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
+      itemCount: rows.length,
+      itemBuilder: (context, index) => animateEntrance
+          ? AppReveal(delayMs: (index * 30).clamp(0, 300), child: rows[index])
+          : rows[index],
     );
   }
 }
@@ -355,45 +444,64 @@ class _DateHeader extends StatelessWidget {
 }
 
 class _AlertTile extends StatelessWidget {
-  final UserAlertModel alert;
+  final InboxNotification item;
+  final DateTime now;
   final VoidCallback onTap;
 
-  const _AlertTile({required this.alert, required this.onTap});
+  const _AlertTile({
+    required this.item,
+    required this.now,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
     final palette = context.fsmPalette;
     final text = context.fsmText;
-    // Brightness-aware risk appearance, so tiles read correctly in light + dark.
-    final appearance = RiskVisuals.resolve(
-      context,
-      RiskLevelX.fromJson(alert.riskLevel),
-    );
-    final unread = !alert.read;
-
-    // Condition + disease, e.g. "Respiratory · Smog" (Sprint 6A, S6A-04). Both
-    // fields are already parsed onto the model but were never surfaced; hide
-    // the row entirely if neither resolves, rather than showing a stray "·".
-    final conditionLabel = kNotificationConditionLabels[alert.category];
-    final captionParts = <String>[
+    final alert = item.alert;
+    final appearance = item.type == InboxType.riskAlert && alert != null
+        ? RiskVisuals.resolve(context, RiskLevelX.fromJson(alert.riskLevel))
+        : null;
+    final unread = !item.read;
+    final conditionLabel = kNotificationConditionLabels[alert?.category];
+    final disease = alert?.disease ?? '';
+    final city = alert?.city ?? '';
+    final caption = [
       if (conditionLabel != null && conditionLabel.isNotEmpty) conditionLabel,
-      if (alert.disease.isNotEmpty) alert.disease,
-    ];
-    final caption = captionParts.join(' · ');
-
-    // One structured announcement per tile instead of TalkBack reading each
-    // child Text separately — mirrors the "Loading" pattern in AppSkeleton.
+      if (disease.isNotEmpty) disease,
+    ].join(' · ');
+    final snoozedUntil = item.snoozedUntil;
+    final status =
+        item.doseStatus ??
+        (snoozedUntil != null && snoozedUntil.isAfter(now)
+            ? 'Snoozed until ${TimeOfDay.fromDateTime(snoozedUntil.toLocal()).format(context)}'
+            : null);
+    final time = inboxTimeLabel(item.timestamp, now);
+    final destination = switch (item.route) {
+      '/check-in' => 'Open Check-In',
+      '/adherence-history' => 'Open Adherence Journey',
+      '/weekly-report' => 'Open Weekly Report',
+      '/risk-map' => 'Open Risk Map',
+      '/resources' => 'Open Resources',
+      '/nearby-hospitals' => 'Open Nearby Hospitals',
+      '/home' => 'Open Home',
+      _ => 'Mark as read',
+    };
     final buffer = StringBuffer();
     if (unread) buffer.write('Unread. ');
-    buffer.write('${appearance.label} risk');
-    if (alert.disease.isNotEmpty) buffer.write(', ${alert.disease}');
-    if (alert.city.isNotEmpty) buffer.write(' in ${alert.city}');
-    buffer.write('. ${alert.title}');
+    buffer.write(
+      appearance == null ? item.type.label : '${appearance.label} risk',
+    );
+    if (disease.isNotEmpty) buffer.write(', $disease');
+    if (city.isNotEmpty) buffer.write(' in $city');
+    buffer.write('. ${item.title}');
     final semanticsLabel = buffer.toString();
 
     return Semantics(
       button: true,
       label: semanticsLabel,
+      hint: [item.body, time, ?status, destination].join('. '),
+      onTap: onTap,
       child: ExcludeSemantics(
         child: Material(
           color: Colors.transparent,
@@ -404,12 +512,13 @@ class _AlertTile extends StatelessWidget {
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
                 color: unread
-                    ? appearance.fill
+                    ? appearance?.fill ??
+                          palette.primary.withValues(alpha: 0.09)
                     : ForeSeeMeSurface.fill(context),
                 borderRadius: BorderRadius.circular(ForeSeeMeRadius.md),
                 border: Border.all(
                   color: unread
-                      ? appearance.border
+                      ? appearance?.border ?? palette.outlineVariant
                       : ForeSeeMeSurface.stroke(context),
                 ),
               ),
@@ -419,14 +528,25 @@ class _AlertTile extends StatelessWidget {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(appearance.icon, size: 22, color: appearance.color),
+                      Icon(
+                        appearance?.icon ??
+                            switch (item.type) {
+                              InboxType.medicationReminder =>
+                                Icons.medication_outlined,
+                              InboxType.medicationInsight ||
+                              InboxType.weeklyReport => Icons.insights_rounded,
+                              _ => Icons.notifications_none_rounded,
+                            },
+                        size: 22,
+                        color: appearance?.color ?? palette.primary,
+                      ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              alert.title,
+                              item.title,
                               style: text.bodyMedium?.copyWith(
                                 color: palette.textPrimary,
                                 fontWeight: unread
@@ -437,7 +557,7 @@ class _AlertTile extends StatelessWidget {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              alert.body,
+                              item.body,
                               style: text.bodyMedium?.copyWith(
                                 color: palette.textSecondary,
                               ),
@@ -461,17 +581,44 @@ class _AlertTile extends StatelessWidget {
                           height: 9,
                           margin: const EdgeInsets.only(top: 4),
                           decoration: BoxDecoration(
-                            color: appearance.color,
+                            color: appearance?.color ?? palette.primary,
                             shape: BoxShape.circle,
                           ),
                         ),
                       ],
                     ],
                   ),
-                  if (alert.recommendation != null) ...[
+                  if (alert?.recommendation != null) ...[
                     const SizedBox(height: 12),
-                    _RecommendationRow(recommendation: alert.recommendation!),
+                    _RecommendationRow(recommendation: alert!.recommendation!),
                   ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      Text(
+                        '${item.type.label} · $time',
+                        style: text.bodySmall?.copyWith(
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                      if (status != null)
+                        Text(
+                          status,
+                          style: text.bodySmall?.copyWith(
+                            color: palette.textSecondary,
+                          ),
+                        ),
+                      if (item.route != null)
+                        Text(
+                          destination,
+                          style: text.bodySmall?.copyWith(
+                            color: palette.primary,
+                          ),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -531,4 +678,3 @@ class _RecommendationRow extends StatelessWidget {
     );
   }
 }
-

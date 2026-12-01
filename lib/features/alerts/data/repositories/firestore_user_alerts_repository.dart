@@ -23,6 +23,25 @@ class FirestoreUserAlertsRepository implements UserAlertsRepository {
   /// not raising this constant indefinitely.
   static const int _inboxWindowSize = 50;
 
+  // Mirrors the operator publisher's narrow navigation contract.
+  static const _systemUpdateRoutes = {'/home', '/resources', '/risk-map'};
+
+  bool _validInboxItem(Map<String, dynamic> data, {required bool fromCache}) {
+    if (data['category'] != 'system_update') return true;
+    final title = data['title'];
+    final body = data['body'];
+    return !fromCache &&
+        title is String &&
+        title.trim().isNotEmpty &&
+        title.length <= 120 &&
+        body is String &&
+        body.trim().isNotEmpty &&
+        body.length <= 1000 &&
+        data['createdAt'] is Timestamp &&
+        data['read'] is bool &&
+        _systemUpdateRoutes.contains(data['deepLink']);
+  }
+
   /// Per-user inbox items live at `userAlerts/{uid}/items`.
   CollectionReference<Map<String, dynamic>> _itemsRef(String uid) =>
       _firestore.collection('userAlerts').doc(uid).collection('items');
@@ -47,9 +66,15 @@ class FirestoreUserAlertsRepository implements UserAlertsRepository {
     return _itemsRef(uid)
         .orderBy('createdAt', descending: true)
         .limit(_inboxWindowSize)
-        .snapshots()
+        .snapshots(includeMetadataChanges: true)
         .map(
           (snapshot) => snapshot.docs
+              .where(
+                (doc) => _validInboxItem(
+                  doc.data(),
+                  fromCache: snapshot.metadata.isFromCache,
+                ),
+              )
               .map((doc) => UserAlertModel.fromJson(doc.id, doc.data()))
               .toList(),
         );
@@ -59,28 +84,31 @@ class FirestoreUserAlertsRepository implements UserAlertsRepository {
   Future<void> markRead(String uid, String alertId) async {
     // Only `read`/`readAt` may change (owner mark-read rule §6). `readAt` uses a
     // server timestamp so it matches the engine's write convention.
-    await _itemsRef(uid).doc(alertId).update({
-      'read': true,
-      'readAt': FieldValue.serverTimestamp(),
-    });
+    final item = _itemsRef(uid).doc(alertId);
+    try {
+      await item.update({'read': true, 'readAt': FieldValue.serverTimestamp()});
+    } on FirebaseException catch (error) {
+      if (alertId.startsWith('system-update:') &&
+          (error.code == 'permission-denied' || error.code == 'not-found') &&
+          !(await item.get(const GetOptions(source: Source.server))).exists) {
+        return;
+      }
+      rethrow;
+    }
   }
 
   @override
   Future<void> markAllRead(String uid) async {
-    // Same two fields as markRead, applied to every currently-unread doc in
-    // one batch — still within the owner mark-read rule §6 (no new field, no
-    // new permission, one write per doc exactly as a loop of markRead would
-    // produce, just atomic).
+    // Use the owner rule for every unread item, with bounded concurrency.
     final unread = await _itemsRef(uid).where('read', isEqualTo: false).get();
     if (unread.docs.isEmpty) return;
 
-    final batch = _firestore.batch();
-    for (final doc in unread.docs) {
-      batch.update(doc.reference, {
-        'read': true,
-        'readAt': FieldValue.serverTimestamp(),
-      });
+    // Independent writes also allow an announcement withdrawn after this
+    // query to disappear without blocking the other read receipts.
+    for (var offset = 0; offset < unread.docs.length; offset += 25) {
+      await Future.wait(
+        unread.docs.skip(offset).take(25).map((doc) => markRead(uid, doc.id)),
+      );
     }
-    await batch.commit();
   }
 }

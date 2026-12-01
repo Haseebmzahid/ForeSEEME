@@ -12,6 +12,9 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from threading import local
 from typing import Callable, Protocol
 
 from app.jobs.alerting.recommendation_lookup import Recommendation
@@ -25,6 +28,8 @@ class SendResult:
     status: str  # "sent" | "token_invalid" | "failed"
     message_id: str | None = None
     error: str | None = None
+    retryable: bool = False
+    retry_after: timedelta | None = None
 
 
 # Human noun phrase per driver, for a calm title.
@@ -125,3 +130,113 @@ class FirebaseAdminFcmSender:
                 )
                 self._sleep(self._backoff_seconds * (2**attempt))
                 attempt += 1
+
+
+def retry_after(value: str | None, now: datetime) -> timedelta | None:
+    if not value:
+        return None
+    try:
+        value = value.strip()
+        if value.isascii() and value.isdecimal():
+            return timedelta(seconds=int(value))
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            return None
+        return max(timedelta(), date - now)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def classify_response(response, now: datetime) -> SendResult:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    status = response.status_code
+    if status == 200:
+        message_id = payload.get("name")
+        if isinstance(message_id, str) and message_id:
+            return SendResult("sent", message_id)
+        return SendResult("failed", error="ambiguous_success_response", retryable=True)
+
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    details = error.get("details")
+    code = next((
+        detail.get("errorCode") for detail in (details if isinstance(details, list) else [])
+        if isinstance(detail, dict)
+        and detail.get("@type") == "type.googleapis.com/google.firebase.fcm.v1.FcmError"
+    ), None)
+    if code == "UNREGISTERED":
+        return SendResult("token_invalid", error="unregistered")
+    if status == 400 and (code == "INVALID_ARGUMENT" or error.get("status") == "INVALID_ARGUMENT"):
+        # INVALID_ARGUMENT also covers malformed messages. Prune only on the
+        # provider's explicit registration-token diagnostic.
+        message = str(error.get("message", "")).lower()
+        if "registration token" in message and ("invalid" in message or "not a valid" in message):
+            return SendResult("token_invalid", error="invalid_token")
+        return SendResult("failed", error="invalid_argument")
+    transient = {408: "timeout", 429: "quota_exceeded", 500: "internal",
+                 502: "bad_gateway", 503: "unavailable", 504: "gateway_timeout"}
+    if status in transient:
+        return SendResult("failed", error=transient[status], retryable=True,
+                          retry_after=retry_after(response.headers.get("Retry-After"), now))
+    return SendResult("failed", error=f"http_{status}")
+
+
+class SingleAttemptFcmSender:
+    """Public HTTP v1 using Admin credentials and a no-retry HTTP transport.
+
+    The pinned Admin messaging client silently retries 500/503 and socket
+    errors. Risk alerts need exactly one application-controlled POST per
+    reserved attempt. Weekly reports keep their existing SDK sender.
+    """
+
+    def __init__(self, app, *, clock=lambda: datetime.now(timezone.utc), before_request=None):
+        self._url = f"https://fcm.googleapis.com/v1/projects/{app.project_id}/messages:send"
+        self._credentials = app.credential.get_credential()
+        self._local = local()
+        self._clock = clock
+        self._before_request = before_request
+
+    def _session(self):
+        from google.auth.transport.requests import AuthorizedSession
+        from requests.adapters import HTTPAdapter
+
+        if not hasattr(self._local, "session"):
+            before_request = self._before_request
+
+            class FcmTransport(HTTPAdapter):
+                def send(self, request, **kwargs):
+                    if before_request is not None:
+                        before_request()
+                    return super().send(request, **kwargs)
+
+            session = AuthorizedSession(
+                self._credentials, max_refresh_attempts=0, refresh_timeout=5,
+            )
+            session.mount("https://", FcmTransport(max_retries=0))
+            self._local.session = session
+        return self._local.session
+
+    def send(self, *, token, title, body, data, still_current=None):
+        from google.auth.exceptions import TransportError
+        from requests import exceptions as request_errors
+
+        try:
+            response = self._session().post(
+                self._url,
+                json={"message": {
+                    "token": token, "notification": {"title": title, "body": with_push_disclaimer(body)},
+                    "data": data,
+                }},
+                timeout=(3, 10), allow_redirects=False,
+            )
+        except request_errors.Timeout:
+            return SendResult("failed", error="timeout", retryable=True)
+        except (request_errors.ConnectionError, TransportError):
+            return SendResult("failed", error="connection", retryable=True)
+        return classify_response(response, self._clock())

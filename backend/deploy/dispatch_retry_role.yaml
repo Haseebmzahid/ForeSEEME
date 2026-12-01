@@ -1,0 +1,11 @@
+title: ForeSeeMe Risk Retry Runtime
+description: Firestore outbox, eligibility and heartbeat access plus FCM send
+stage: GA
+includedPermissions:
+  - datastore.databases.get
+  - datastore.entities.create
+  - datastore.entities.delete
+  - datastore.entities.get
+  - datastore.entities.list
+  - datastore.entities.update
+  - cloudmessaging.messages.create

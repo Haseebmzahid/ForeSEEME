@@ -3,7 +3,7 @@
 Asserts: an asthma user in a city transitioning into High smog risk gets ONE
 personalized, cited alert; a non-matching / disabled user gets none; steady risk
 sends nothing; every send attempt is audited; a successful send writes the inbox
-doc; a token-invalid send is audited without an inbox doc.
+doc; a token-invalid send is audited and retains the inbox doc.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from delivery_fakes import MemoryDeliveries
 from app.notification_registrations import Registration
 from app.jobs import dispatch_alerts as job
 from app.jobs.alerting.messaging import SendResult
@@ -74,10 +75,11 @@ class FakeSender:
         return self.result
 
 
-class FakeRepository:
+class FakeRepository(MemoryDeliveries):
     """In-memory ledger that reads its own logs (realistic throttle/idempotency)."""
 
     def __init__(self):
+        super().__init__()
         self.logs: dict[str, dict] = {}
         self.alerts: dict[tuple[str, str], dict] = {}
         self.pruned: list[str] = []
@@ -92,13 +94,14 @@ class FakeRepository:
         return log_id in self.logs
 
     def recently_sent(self, uid, category, since):
-        return any(
-            b["uid"] == uid
-            and b["category"] == category
-            and b["status"] == "sent"
-            and b["createdAt"] >= since
-            for b in self.logs.values()
-        )
+        with self.delivery_lock:
+            return any(
+                b["uid"] == uid
+                and b["category"] == category
+                and b["status"] == "sent"
+                and b["createdAt"] >= since
+                for b in self.logs.values()
+            )
 
     def is_current_registration(self, registration):
         return registration.uid not in self.pruned
@@ -206,7 +209,7 @@ def test_steady_risk_sends_nothing() -> None:
     assert sender.sends == []
 
 
-def test_token_invalid_is_audited_without_inbox() -> None:
+def test_token_invalid_is_audited_and_preserves_inbox() -> None:
     history = FakeHistory({"Lahore": (_city("High"), _city("Medium"))})
     directory = FakeDirectory({"Lahore": [_user("u1", ["Asthma"])]})
     sender = FakeSender(result=SendResult("token_invalid", error="unregistered"))
@@ -216,7 +219,7 @@ def test_token_invalid_is_audited_without_inbox() -> None:
     assert outcomes[0].status == "token_invalid"
     log_id = "u1__Lahore_2026-06-30__respiratory"
     assert repo.logs[log_id]["status"] == "token_invalid"
-    assert ("u1", log_id) not in repo.alerts  # no inbox doc on failure
+    assert ("u1", log_id) in repo.alerts  # inbox persists on final failure
     assert repo.pruned == ["u1"]  # token hygiene: dead token removed
 
 

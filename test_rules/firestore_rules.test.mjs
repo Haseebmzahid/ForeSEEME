@@ -9,6 +9,7 @@
 //     "node test_rules/firestore_rules.test.mjs"
 
 import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import {
   initializeTestEnvironment,
@@ -26,6 +27,7 @@ import {
   updateDoc,
   deleteDoc,
   serverTimestamp,
+  runTransaction,
   where,
 } from 'firebase/firestore';
 
@@ -579,6 +581,54 @@ await check('session: logout receipts are inaccessible to owners and admins', as
   await assertFails(getDoc(doc(newAlice, path)));
   await assertFails(getDoc(doc(admin, path)));
   await assertFails(setDoc(doc(newAlice, path), { throughAuthTime: 0 }));
+});
+
+// Notification responses write the same owned document as Check-In.
+const reminderMedicationPath = 'users/alice/medications/m1';
+const reminderLogPath = 'users/alice/adherence_logs/m1_2026-06-30_0900';
+const reminderLog = (status) => ({
+  medicationId: 'm1',
+  uid: 'alice',
+  scheduledTime: '09:00',
+  date: '2026-06-30',
+  selectedDate: '2026-06-30',
+  status,
+  confirmedAt: serverTimestamp(),
+  timestamp: serverTimestamp(),
+});
+const reminderWrite = (db, status) => runTransaction(db, async (tx) => {
+  const medication = await tx.get(doc(db, reminderMedicationPath));
+  if (!medication.exists()) return false;
+  const ref = doc(db, reminderLogPath);
+  const prior = await tx.get(ref);
+  if (prior.exists() && prior.data().status !== 'pending') return false;
+  tx.set(ref, reminderLog(status));
+  return true;
+});
+
+await check('medication action: revoked, switched, unverified and signed-out sessions are denied', async () => {
+  const unverified = testEnv.authenticatedContext('alice', {
+    email_verified: false, auth_time: 101,
+  }).firestore();
+  for (const db of [alice, bob, unverified, anon]) {
+    await assertFails(reminderWrite(db, 'taken'));
+    await assertFails(setDoc(doc(db, reminderLogPath), reminderLog('taken')));
+  }
+});
+
+await check('medication action: concurrent Taken and automatic Missed preserve the first commit', async () => {
+  for (const statuses of [['taken', 'missed'], ['missed', 'taken']]) {
+    await deleteDoc(doc(newAlice, reminderLogPath));
+    const outcomes = await Promise.all(statuses.map((status) => reminderWrite(newAlice, status)));
+    assert.equal(outcomes.filter(Boolean).length, 1);
+    const committed = (await getDoc(doc(newAlice, reminderLogPath))).data();
+    assert.equal(committed.status, statuses[outcomes.indexOf(true)]);
+    assert.equal(committed.uid, 'alice');
+    assert.ok(committed.confirmedAt);
+    assert.deepEqual(committed.confirmedAt, committed.timestamp);
+    assert.equal(await reminderWrite(newAlice, 'taken'), false);
+    assert.deepEqual((await getDoc(doc(newAlice, reminderLogPath))).data(), committed);
+  }
 });
 
 // PRODUCTION DEFAULT-DENY — a collection with no explicit rule is fully denied.

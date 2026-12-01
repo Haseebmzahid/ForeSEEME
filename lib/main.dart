@@ -14,9 +14,13 @@ import 'core/theme/theme_provider.dart';
 import 'core/services/local_notification_service.dart';
 import 'core/services/platform_config_service.dart';
 import 'features/alerts/presentation/alerts_providers.dart';
+import 'features/alerts/presentation/notification_inbox_providers.dart';
 import 'features/auth/presentation/auth_providers.dart';
 import 'features/auth/presentation/auth_state.dart';
 import 'features/medication/presentation/notification_refresh_provider.dart';
+import 'features/medication/domain/services/medication_notification_action.dart';
+import 'features/medication/presentation/notification_action_provider.dart';
+import 'features/medication/presentation/services/medication_notification_action_handler.dart';
 import 'features/resources/presentation/nearby_hospitals_providers.dart';
 import 'firebase_options.dart';
 
@@ -25,13 +29,21 @@ void main() async {
 
   // Initialize local notifications service
   await LocalNotificationService.initialize();
+  final preferences = await SharedPreferences.getInstance();
+  const migration = 'medication_notification_private_copy_v1';
+  if (preferences.getBool(migration) != true) {
+    try {
+      await LocalNotificationService.removeLegacyMedicationNotifications();
+      await preferences.setBool(migration, true);
+    } on PlatformException {
+      // Retry next launch if the native notification inventory was unavailable.
+    }
+  }
 
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   if (kIsWeb) {
     await FirebaseAuth.instance.setPersistence(Persistence.NONE);
   }
-
-  final preferences = await SharedPreferences.getInstance();
 
   // Resolve the Maps/Places key once (dart-define → native manifest) so the
   // Nearby Hospitals feature reuses the already-configured key at runtime.
@@ -58,6 +70,11 @@ class ForeSeeMeApp extends ConsumerStatefulWidget {
 class _ForeSeeMeAppState extends ConsumerState<ForeSeeMeApp>
     with WidgetsBindingObserver {
   final _messenger = GlobalKey<ScaffoldMessengerState>();
+  late final _medicationActions = MedicationNotificationActionHandler(
+    responses: LocalNotificationService.onMedicationAction,
+    consumeLaunch: LocalNotificationService.consumeLaunchAction,
+    process: _processMedicationAction,
+  );
   @override
   void initState() {
     super.initState();
@@ -72,7 +89,45 @@ class _ForeSeeMeAppState extends ConsumerState<ForeSeeMeApp>
       // Same pattern for medication-notification taps (Sprint UX-M2.5,
       // Phase 6) — a separate handler, its own deep-link vocabulary.
       ref.read(medicationNotificationTapHandlerProvider).start();
+      _medicationActions.start();
     });
+  }
+
+  Future<void> _processMedicationAction(MedicationActionEvent event) async {
+    if (!mounted) return;
+    final feedback = await ref
+        .read(medicationNotificationActionProvider)
+        .process(event, chooseSnooze: _chooseSnooze);
+    if (!mounted || feedback == MedicationActionFeedback.dismissed) return;
+    _messenger.currentState?.showSnackBar(
+      SnackBar(content: Text(feedback.message)),
+    );
+  }
+
+  Future<MedicationNotificationAction?> _chooseSnooze() async {
+    // Let the router finish the frame that restores the verified session
+    // before presenting a dialog on its root navigator.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return null;
+    final navigator = ref.read(appRouterProvider).routerDelegate.navigatorKey;
+    final overlay = navigator.currentState?.overlay;
+    if (overlay == null) return null;
+    return showDialog<MedicationNotificationAction>(
+      context: overlay.context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Snooze reminder'),
+        children: [
+          for (final action in const [
+            MedicationNotificationAction.snooze20,
+            MedicationNotificationAction.snooze30,
+          ])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, action),
+              child: Text(action.label),
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _openLocalPush() async {
@@ -105,6 +160,7 @@ class _ForeSeeMeAppState extends ConsumerState<ForeSeeMeApp>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _medicationActions.dispose();
     super.dispose();
   }
 
@@ -112,6 +168,8 @@ class _ForeSeeMeAppState extends ConsumerState<ForeSeeMeApp>
   Widget build(BuildContext context) {
     // Keep the auth-scoped registration listener active across routed screens.
     ref.listen(alertsControllerProvider, (_, _) {});
+    ref.watch(notificationInboxCaptureProvider);
+    ref.watch(medicationSnoozeSessionProvider);
     ref.listen(authNotifierProvider, (_, state) {
       if (state is AuthStateLogoutUnconfirmed) {
         _messenger.currentState?.showSnackBar(

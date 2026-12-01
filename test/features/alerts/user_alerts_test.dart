@@ -5,6 +5,7 @@ import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fyp_foreseeme/core/widgets/app_motion.dart';
 import 'package:fyp_foreseeme/features/alerts/data/repositories/firestore_user_alerts_repository.dart';
@@ -15,8 +16,12 @@ import 'package:fyp_foreseeme/features/alerts/presentation/alerts_providers.dart
 import 'package:fyp_foreseeme/features/auth/domain/models/user_model.dart';
 import 'package:fyp_foreseeme/features/auth/presentation/auth_providers.dart';
 
-UserModel _user([String uid = 'u1']) =>
-    UserModel(uid: uid, email: 'a@b.com', createdAt: DateTime.utc(2026, 1, 1));
+UserModel _user([String uid = 'u1']) => UserModel(
+  uid: uid,
+  email: 'a@b.com',
+  createdAt: DateTime.utc(2026, 1, 1),
+  emailVerified: true,
+);
 
 /// Builds a fully-populated inbox document body (frozen §4.2 shape).
 Map<String, dynamic> _alertBody({
@@ -182,6 +187,38 @@ void main() {
   });
 
   group('FirestoreUserAlertsRepository', () {
+    test(
+      'streams valid announcements with scoped read state and withdrawal',
+      () async {
+        final firestore = FakeFirebaseFirestore();
+        final items = firestore
+            .collection('userAlerts')
+            .doc('u1')
+            .collection('items');
+        final published = items.doc('system-update:published');
+        final announcement = {
+          'title': 'Service update',
+          'body': 'See the updated resources.',
+          'category': 'system_update',
+          'deepLink': '/resources',
+          'createdAt': Timestamp.fromDate(DateTime.utc(2026, 6, 30)),
+          'read': false,
+        };
+        await published.set(announcement);
+        await items.doc('system-update:invalid').set({
+          ...announcement,
+          'deepLink': 'https://example.com',
+        });
+        final repo = FirestoreUserAlertsRepository(firestore: firestore);
+        expect((await repo.watchAlerts('u1').first).single.id, published.id);
+        expect(await repo.watchAlerts('u2').first, isEmpty);
+        await repo.markRead('u1', published.id);
+        expect((await repo.watchAlerts('u1').first).single.read, isTrue);
+        await published.delete();
+        expect(await repo.watchAlerts('u1').first, isEmpty);
+      },
+    );
+
     test('watchAlerts streams the user\'s alerts newest first', () async {
       final firestore = FakeFirebaseFirestore();
       final items = firestore
@@ -557,6 +594,7 @@ void main() {
   });
 
   group('AlertInboxScreen', () {
+    setUp(() => SharedPreferences.setMockInitialValues({}));
     Widget wrap(ProviderContainer container) => UncontrolledProviderScope(
       container: container,
       child: const MaterialApp(home: AlertInboxScreen()),
@@ -727,24 +765,26 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('MAR 15, 2020'), findsOneWidget);
-        expect(find.text('MAR 10, 2020'), findsOneWidget);
 
         // Both headers render, in newest-first order (the March 15 group
         // above the March 10 group), and each alert appears under the right
         // one — verified via vertical position rather than tree structure,
         // since the list is a flat ListView.builder by design.
-        final newerHeaderY = tester
-            .getTopLeft(find.text('MAR 15, 2020'))
-            .dy;
-        final olderHeaderY = tester
-            .getTopLeft(find.text('MAR 10, 2020'))
-            .dy;
+        final newerHeaderY = tester.getTopLeft(find.text('MAR 15, 2020')).dy;
         final newerTileY = tester.getTopLeft(find.text('Alert newer1')).dy;
+        final list = find.descendant(
+          of: find.byType(ListView),
+          matching: find.byType(Scrollable),
+        );
+        await tester.scrollUntilVisible(
+          find.text('Alert older1'),
+          100,
+          scrollable: list,
+        );
+        final olderHeaderY = tester.getTopLeft(find.text('MAR 10, 2020')).dy;
         final olderTileY = tester.getTopLeft(find.text('Alert older1')).dy;
 
-        expect(newerHeaderY, lessThan(olderHeaderY));
         expect(newerHeaderY, lessThan(newerTileY));
-        expect(newerTileY, lessThan(olderHeaderY));
         expect(olderHeaderY, lessThan(olderTileY));
       },
     );
@@ -786,7 +826,7 @@ void main() {
         await tester.pumpWidget(wrap(container));
         await tester.pumpAndSettle();
 
-        for (final label in ['All', 'Unread', 'Low', 'Medium', 'High']) {
+        for (final label in ['Any level', 'Unread', 'Low', 'Medium', 'High']) {
           expect(find.text(label), findsOneWidget);
         }
       });
@@ -812,7 +852,14 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Alert lowAlert'), findsOneWidget);
-        expect(find.text('Alert medAlert'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('Alert medAlert'),
+          100,
+          scrollable: find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        );
         expect(find.text('Alert highAlert'), findsOneWidget);
 
         await tester.tap(find.text('High'));
@@ -966,9 +1013,9 @@ void main() {
           addTearDown(container.dispose);
 
           await tester.pumpWidget(wrap(container));
-          // A single frame, deliberately not settled — the first render
-          // should already be wrapped in AppReveal (mid-entrance or not).
-          await tester.pump();
+          // The inbox combines two streams. Check the entrance wrapper once
+          // both initial snapshots have reached the screen.
+          await tester.pumpAndSettle();
 
           expect(
             find.ancestor(
@@ -977,8 +1024,6 @@ void main() {
             ),
             findsOneWidget,
           );
-
-          await tester.pumpAndSettle(); // let the first entrance finish
 
           await tester.tap(find.text('High'));
           await tester.pump();

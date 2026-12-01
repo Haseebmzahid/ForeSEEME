@@ -145,6 +145,11 @@ Future<void> refreshMedicationNotifications(
       await _refreshWeeklyReflection(container, journey, now, uid, ledger);
       bool valid() =>
           current() && container.read(authStateProvider).value?.uid == uid;
+      await ledger.reconcileSnoozes(
+        medications: medications,
+        logs: logs,
+        current: valid,
+      );
       await ledger.reconcile(valid);
       if (valid()) {
         await _maybeCelebrateMissionComplete(container, journey, now, uid);
@@ -306,4 +311,10 @@ final notificationRefreshProvider = Provider<void>((ref) {
       unawaited(refreshMedicationNotifications(ref.container, uid));
     });
   }, fireImmediately: true);
+  ref.listen(adherenceNotifierProvider, (previous, next) {
+    if (previous?.isLoading == true && next.hasValue && !next.isLoading) {
+      final uid = ref.read(authStateProvider).value?.uid ?? '';
+      unawaited(refreshMedicationNotifications(ref.container, uid));
+    }
+  });
 });

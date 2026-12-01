@@ -59,6 +59,7 @@ class RunReport:
     counts: dict[str, int] = field(default_factory=dict)
     error: str | None = None
     model_version: str | None = None
+    metrics: dict[str, int] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -84,6 +85,7 @@ class RunReport:
             "total": self.total,
             "counts": dict(self.counts),
             "error": "job_execution_failed" if self.error else None,
+            **({"metrics": dict(self.metrics)} if self.metrics else {}),
             **({"lastSuccessfulModelVersion": self.model_version} if self.model_version else {}),
         }
 
@@ -135,6 +137,7 @@ def emit(report: RunReport, *, sink: HeartbeatSink, logger: logging.Logger) -> N
             "counts": report.counts,
             "durationMs": report.duration_ms,
             "error": report.to_document()["error"],
+            **({"metrics": report.metrics} if report.metrics else {}),
         },
     )
 
@@ -170,7 +173,9 @@ class FirestoreHeartbeatSink:
                 # Upgrade legacy healthy heartbeats before a failed run replaces them.
                 update["lastSuccessfulAt"] = previous["finishedAt"]
             if update:
-                transaction.set(ref, update, merge=True)
+                # Dispatch health proofs compare whole maps. Replacing each
+                # top-level field removes outcome keys from previous runs.
+                transaction.set(ref, update, merge=list(update) if "metrics" in body else True)
 
         write(self._db.transaction(max_attempts=3))
 
