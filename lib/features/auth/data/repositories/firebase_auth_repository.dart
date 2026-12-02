@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import '../../domain/models/second_factor_challenge.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:google_sign_in/google_sign_in.dart';
@@ -36,7 +38,14 @@ class FirebaseAuthRepository implements AuthRepository {
           if (user.emailVerified) {
             try {
               verified = await _hasVerifiedToken(user);
-            } catch (_) {
+            } catch (error) {
+              if (kDebugMode) {
+                debugPrint(
+                  'Auth verification authenticated=true '
+                  'uid=${user.uid} type=${error.runtimeType} '
+                  'code=${error is firebase_auth.FirebaseAuthException ? error.code : "unknown"}',
+                );
+              }
               // Stay pending and let the account holder retry from the screen.
             }
           }

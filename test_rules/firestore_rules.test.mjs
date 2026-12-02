@@ -533,7 +533,43 @@ await check('disclaimer: client timestamp denied', () =>
 await check('disclaimer: unknown version denied', () =>
   assertFails(setDoc(record(alice, 'alice', 'v2'), { ...accepted, version: 'v2' })),
 );
+for (const provider of ['google.com', 'password']) {
+  await check('disclaimer: verified ' + provider + ' first transaction, commit and repeat login', async () => {
+    const uid = provider + '-test';
+    const claims = { email_verified: true, firebase: { sign_in_provider: provider } };
+    const db = testEnv.authenticatedContext(uid, claims).firestore();
+    await runTransaction(db, async tx => {
+      const ref = record(db, uid);
+      assert.equal((await tx.get(ref)).exists(), false);
+      tx.set(ref, accepted);
+    });
+    const next = testEnv.authenticatedContext(uid, claims).firestore();
+    const snap = await getDoc(record(next, uid));
+    assert.equal(snap.metadata.hasPendingWrites, false);
+    assert.ok(snap.data().acceptedAt.toMillis() > 0);
+  });
+}
+const confirmation = (db, uid) => doc(record(db, uid), 'reacceptances/confirmation');
+await check('disclaimer: malformed history permits a single owner confirmation', async () => {
+  const uid = 'renewal';
+  const db = testEnv.authenticatedContext(uid, {email_verified: true}).firestore();
+  await assertFails(setDoc(confirmation(db, uid), accepted));
+  await testEnv.withSecurityRulesDisabled(ctx => setDoc(record(ctx.firestore(), uid), {version:'v1'}));
+  await assertFails(setDoc(confirmation(bob, uid), accepted));
+  await assertFails(getDoc(confirmation(bob, uid)));
+  await assertFails(setDoc(confirmation(db, uid), {...accepted, acceptedAt:new Date(0)}));
+  await assertSucceeds(setDoc(confirmation(db, uid), accepted));
+  await assertFails(setDoc(confirmation(db, uid), accepted));
+  await assertFails(deleteDoc(confirmation(db, uid)));
+  assert.deepEqual((await getDoc(record(db, uid))).data(), {version:'v1'});
+});
+await check('disclaimer: unverified owner cannot read or create', async () => {
+  const db = testEnv.authenticatedContext('alice', {email_verified:false}).firestore();
+  await assertFails(getDoc(record(db)));
+  await assertFails(setDoc(record(db), accepted));
+});
 await check('disclaimer: owner can create', () => assertSucceeds(setDoc(record(alice), accepted)));
+await check('disclaimer: valid history cannot be renewed', () => assertFails(setDoc(confirmation(alice, 'alice'), accepted)));
 await check('disclaimer: owner can read', () => assertSucceeds(getDoc(record(alice))));
 await check('disclaimer: cross-user read denied', () => assertFails(getDoc(record(bob))));
 await check('disclaimer: owner cannot rewrite', () => assertFails(setDoc(record(alice), accepted)));
@@ -549,6 +585,10 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
 });
 const oldAlice = testEnv.authenticatedContext('alice', { auth_time: 100, email_verified: true }).firestore();
 const newAlice = testEnv.authenticatedContext('alice', { auth_time: 101, email_verified: true }).firestore();
+await check('disclaimer: cutoff denies owner reads and transactions', async () => {
+  await assertFails(getDoc(record(oldAlice)));
+  await assertFails(runTransaction(oldAlice, async tx => {await tx.get(record(oldAlice)); tx.set(record(oldAlice), accepted);}));
+});
 await check('bookmarks: revoked session cannot read, save or remove', async () => {
   const old = doc(oldAlice, bookmarkPath);
   await assertFails(getDoc(old));

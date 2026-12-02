@@ -155,12 +155,24 @@ service cloud.firestore {
     // Account-bound, server-timestamped acceptance with no client edits.
     // Allow each released version here before shipping a client that requires it.
     match /medicalDisclaimerAcceptances/{uid}/versions/{version} {
+      function validNewAcceptance() {
+        return version == 'v1'
+          && request.resource.data.keys().hasOnly(['version', 'acceptedAt'])
+          && request.resource.data.version == version
+          && request.resource.data.acceptedAt == request.time;
+      }
       allow get: if owns(uid);
-      allow create: if owns(uid)
-        && version == 'v1'
-        && request.resource.data.keys().hasOnly(['version', 'acceptedAt'])
-        && request.resource.data.version == version
-        && request.resource.data.acceptedAt == request.time;
+      allow create: if owns(uid) && validNewAcceptance();
+
+      match /reacceptances/confirmation {
+        function needsConfirmation() {
+          let original = get(/databases/$(database)/documents/medicalDisclaimerAcceptances/$(uid)/versions/$(version)).data;
+          return original.get('version', '') != version
+            || !(original.get('acceptedAt', null) is timestamp);
+        }
+        allow get: if owns(uid);
+        allow create: if owns(uid) && validNewAcceptance() && needsConfirmation();
+      }
     }
 
     // The dispatch ledger contains per-user data. Clients read aggregates only.

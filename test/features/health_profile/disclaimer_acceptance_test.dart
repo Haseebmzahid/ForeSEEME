@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +15,26 @@ import 'package:fyp_foreseeme/features/health_profile/domain/repositories/discla
 import 'package:fyp_foreseeme/features/health_profile/presentation/disclaimer_acceptance_screen.dart';
 import 'package:fyp_foreseeme/features/health_profile/presentation/disclaimer_providers.dart';
 import 'package:fyp_foreseeme/features/health_profile/presentation/health_profile_providers.dart';
+
+import 'package:fyp_foreseeme/features/alerts/presentation/alerts_providers.dart';
+import 'package:fyp_foreseeme/features/medication/presentation/adherence_notifier.dart';
+import 'package:fyp_foreseeme/features/medication/presentation/notification_refresh_provider.dart';
+import 'package:fyp_foreseeme/features/medication/presentation/adherence_journey_provider.dart';
+import 'package:fyp_foreseeme/features/insights/presentation/insights_providers.dart';
+import 'package:fyp_foreseeme/features/risk/presentation/risk_override_provider.dart';
+import 'package:fyp_foreseeme/features/risk/presentation/risk_provider.dart';
+
+class _ReadRepository implements DisclaimerRepository {
+  _ReadRepository(this.read);
+  Future<bool> Function() read;
+
+  @override
+  Future<bool> hasAccepted(String uid, String version) => read();
+
+  @override
+  Future<void> accept(String uid, String version) =>
+      throw StateError('Unexpected write');
+}
 
 class _FailingRepository implements DisclaimerRepository {
   final write = Completer<void>();
@@ -73,28 +94,38 @@ void main() {
     });
   }
 
-  testWidgets('verification replaces the gate and leaves reset reachable', (tester) async {
+  testWidgets('verification replaces the gate and leaves reset reachable', (
+    tester,
+  ) async {
     final accounts = StreamController<UserModel?>();
-    final container = ProviderContainer(overrides: [
-      authStateProvider.overrideWith((_) => accounts.stream),
-      profileExistsProvider.overrideWithValue(const AsyncData(false)),
-      disclaimerAcceptedProvider.overrideWithValue(const AsyncData(false)),
-    ]);
+    final container = ProviderContainer(
+      overrides: [
+        authStateProvider.overrideWith((_) => accounts.stream),
+        profileExistsProvider.overrideWithValue(const AsyncData(false)),
+        disclaimerAcceptedProvider.overrideWithValue(const AsyncData(false)),
+      ],
+    );
     addTearDown(accounts.close);
     addTearDown(container.dispose);
     container.listen(authStateProvider, (_, _) {});
     final router = container.read(appRouterProvider);
     addTearDown(router.dispose);
     late BuildContext context;
-    await tester.pumpWidget(Builder(builder: (value) {
-      context = value;
-      return const SizedBox.shrink();
-    }));
+    await tester.pumpWidget(
+      Builder(
+        builder: (value) {
+          context = value;
+          return const SizedBox.shrink();
+        },
+      ),
+    );
 
     Future<String> destination(String path) async {
-      final matches = await router.routeInformationParser.parseRouteInformationWithDependencies(
-        RouteInformation(uri: Uri.parse(path)), context,
-      );
+      final matches = await router.routeInformationParser
+          .parseRouteInformationWithDependencies(
+            RouteInformation(uri: Uri.parse(path)),
+            context,
+          );
       return matches.uri.path;
     }
 
@@ -114,6 +145,16 @@ void main() {
         authStateProvider.overrideWithValue(AsyncData(user)),
         profileExistsProvider.overrideWithValue(const AsyncData(true)),
         disclaimerRepositoryProvider.overrideWithValue(repository),
+        notificationRefreshProvider.overrideWith((_) {}),
+        unreadAlertCountProvider.overrideWithValue(0),
+        medicationsStreamProvider.overrideWithValue(const AsyncData([])),
+        userCityProvider.overrideWithValue(const AsyncData(null)),
+        currentCityRiskProvider.overrideWithValue(const AsyncData(null)),
+        currentCityOverrideProvider.overrideWith((_) => null),
+        adherenceJourneyProvider(
+          user.uid,
+        ).overrideWithValue(const AsyncLoading()),
+        adherenceInsightsProvider.overrideWithValue(const AsyncLoading()),
       ],
     );
     addTearDown(container.dispose);
@@ -144,9 +185,51 @@ void main() {
           .doc('medicalDisclaimerAcceptances/alice/versions/v1')
           .get();
       expect(record.data()?.keys, unorderedEquals(['acceptedAt', 'version']));
-      expect(record.data()?['acceptedAt'], isNotNull);
+      expect(record.data()?['acceptedAt'], isA<Timestamp>());
     },
   );
+
+  for (final (reason, data) in <(String, Map<String, dynamic>)>[
+    ('missing-timestamp', {'version': 'v1'}),
+    ('invalid-timestamp-type', {'version': 'v1', 'acceptedAt': 'yesterday'}),
+    ('version-mismatch', {'version': 'old', 'acceptedAt': Timestamp.now()}),
+  ]) {
+    test('explicit reacceptance preserves original with $reason', () async {
+      final db = FakeFirebaseFirestore();
+      final repo = FirestoreDisclaimerRepository(firestore: db);
+      final record = db.doc('medicalDisclaimerAcceptances/alice/versions/v1');
+      await record.set(data);
+      await expectLater(
+        repo.hasAccepted('alice', 'v1'),
+        throwsA(
+          isA<InvalidAcceptance>().having((e) => e.reason, 'reason', reason),
+        ),
+      );
+      await repo.accept('alice', 'v1');
+      expect(await repo.hasAccepted('alice', 'v1'), isTrue);
+      expect((await record.get()).data(), data);
+      expect(
+        (await record.collection('reacceptances').doc('confirmation').get())
+            .data()?['acceptedAt'],
+        isA<Timestamp>(),
+      );
+    });
+  }
+
+  test('historical metadata preserves legitimate acceptance', () async {
+    final db = FakeFirebaseFirestore();
+    await db.doc('medicalDisclaimerAcceptances/alice/versions/v1').set({
+      'version': 'v1',
+      'acceptedAt': Timestamp.now(),
+      'locale': 'en',
+    });
+    expect(
+      await FirestoreDisclaimerRepository(
+        firestore: db,
+      ).hasAccepted('alice', 'v1'),
+      isTrue,
+    );
+  });
 
   test(
     'a fresh container reloads acceptance and an account switch clears it',
@@ -181,9 +264,14 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       await restarted.pump();
       expect(await restarted.read(disclaimerAcceptedProvider.future), isFalse);
+      accounts.add(user);
+      await Future<void>.delayed(Duration.zero);
+      await restarted.pump();
+      expect(await restarted.read(disclaimerAcceptedProvider.future), isTrue);
       accounts.add(
         UserModel(
           uid: 'bob',
+          emailVerified: true,
           email: 'bob@example.test',
           createdAt: DateTime.utc(2026),
         ),
@@ -193,6 +281,101 @@ void main() {
       expect(await restarted.read(disclaimerAcceptedProvider.future), isFalse);
     },
   );
+
+  for (final (code, message) in [
+    ('unavailable', 'service is unreachable'),
+    ('permission-denied', 'was denied'),
+    ('unauthenticated', 'session has ended'),
+    ('timeout', 'request timed out'),
+  ]) {
+    testWidgets('failed read $code permits retry before accepting', (
+      tester,
+    ) async {
+      final repository = _ReadRepository(
+        () => code == 'timeout'
+            ? Completer<bool>().future
+            : Future.error(
+                FirebaseException(plugin: 'cloud_firestore', code: code),
+              ),
+      );
+      final container = containerFor(repository);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: DisclaimerAcceptanceScreen()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(disclaimerTimeout);
+      await tester.pumpAndSettle();
+      expect(find.textContaining(message), findsOneWidget);
+      expect(find.text('I accept'), findsNothing);
+      repository.read = () async => false;
+      await tester.tap(find.text('Retry check'));
+      await tester.pumpAndSettle();
+      expect(find.text('I accept'), findsOneWidget);
+    });
+  }
+
+  testWidgets('confirmed transaction refreshes router and displays dashboard', (
+    tester,
+  ) async {
+    final repo = FirestoreDisclaimerRepository(
+      firestore: FakeFirebaseFirestore(),
+    );
+    final container = containerFor(repo);
+    final router = container.read(appRouterProvider);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('I accept'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(router.routerDelegate.currentConfiguration.uri.path, '/home');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(DashboardScreen), findsOneWidget);
+  });
+
+  for (final timeout in [false, true]) {
+    testWidgets('interrupted write can be checked again (timeout=$timeout)', (
+      tester,
+    ) async {
+      final repo = _FailingRepository();
+      final container = containerFor(repo);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: DisclaimerAcceptanceScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('I accept'));
+      await tester.pump();
+      if (timeout) {
+        await tester.pump(disclaimerTimeout);
+      } else {
+        repo.write.completeError(
+          FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'),
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining(
+          timeout ? 'request timed out' : 'service is unreachable',
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Retry check'));
+      await tester.pumpAndSettle();
+      expect(find.text('I accept'), findsOneWidget);
+    });
+  }
 
   testWidgets(
     'direct dashboard navigation is gated and a failed write keeps it gated',
@@ -222,16 +405,15 @@ void main() {
 
       await tester.tap(find.text('I accept'));
       await tester.pumpAndSettle();
-      expect(find.text('Checking acceptance…'), findsOneWidget);
+      expect(find.text('Saving acceptance…'), findsOneWidget);
       router.go('/home');
       await tester.pumpAndSettle();
       expect(find.byType(DashboardScreen), findsNothing);
-      repository.write.completeError(StateError('Offline'));
-      await tester.pumpAndSettle();
-      expect(
-        find.textContaining('couldn’t confirm acceptance'),
-        findsOneWidget,
+      repository.write.completeError(
+        FirebaseException(plugin: 'cloud_firestore', code: 'permission-denied'),
       );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('was denied'), findsOneWidget);
       router.go('/home');
       await tester.pumpAndSettle();
       expect(find.byType(DashboardScreen), findsNothing);

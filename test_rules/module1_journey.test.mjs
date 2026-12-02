@@ -9,7 +9,7 @@ import {
 } from 'firebase/auth';
 import {
   connectFirestoreEmulator, doc, getDocFromServer, initializeFirestore,
-  serverTimestamp, setDoc, terminate, writeBatch,
+  runTransaction, serverTimestamp, setDoc, terminate, writeBatch,
 } from 'firebase/firestore';
 
 const projectId = 'demo-foreseeme';
@@ -41,6 +41,18 @@ async function codeFor(requestType) {
     entry.email === email && entry.requestType === requestType)?.oobCode;
   assert.ok(code, 'Expected an emulator action code');
   return code;
+}
+
+async function acceptDisclaimer(uid) {
+  const consent = doc(db, 'medicalDisclaimerAcceptances', uid, 'versions', 'v1');
+  await runTransaction(db, async tx => {
+    assert.equal((await tx.get(consent)).exists(), false);
+    tx.set(consent, {version: 'v1', acceptedAt: serverTimestamp()});
+  });
+  const confirmed = await getDocFromServer(consent);
+  assert.equal(confirmed.metadata.hasPendingWrites, false);
+  assert.ok(confirmed.data().acceptedAt.toMillis() > 0);
+  return consent;
 }
 
 try {
@@ -79,9 +91,11 @@ try {
   edit.set(userDoc, {}, { merge: true });
   edit.set(profile, { city: 'Karachi', lastUpdated: serverTimestamp() }, { merge: true });
   await edit.commit();
+  const emailConsent = await acceptDisclaimer(pending.uid);
   await signOut(auth);
   await signInWithEmailAndPassword(auth, email, password);
   assert.equal((await getDocFromServer(userDoc)).data().notificationPreferences.lowRiskUpdates, true);
+  assert.equal((await getDocFromServer(emailConsent)).data().version, 'v1');
   const stored = (await getDocFromServer(profile)).data();
   assert.equal(stored.city, 'Karachi');
   assert.deepEqual(stored.chronicConditions, []);
@@ -117,9 +131,12 @@ try {
     uid: google.uid, city: 'Islamabad', chronicConditions: ['Asthma'],
     lastUpdated: serverTimestamp(),
   });
+  const googleConsent = await acceptDisclaimer(google.uid);
+  await assert.rejects(getDocFromServer(emailConsent), {code: 'permission-denied'});
   await signOut(auth);
   assert.equal((await signInWithCredential(auth, googleIdentity)).user.uid, google.uid);
   assert.equal((await getDocFromServer(googleProfile)).data().city, 'Islamabad');
+  assert.equal((await getDocFromServer(googleConsent)).data().version, 'v1');
   console.log('PASS: verified mock Google account, onboarding and profile restoration');
 } finally {
   await terminate(db);
