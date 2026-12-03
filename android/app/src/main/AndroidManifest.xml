@@ -13,6 +13,9 @@
         android:usesCleartextTraffic="false"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <meta-data
+            android:name="asset_statements"
+            android:resource="@string/foreseeme_passkey_asset_statements" />
         <!-- Google Maps Android key — value injected from local.properties via
              Gradle (manifestPlaceholders). The raw key is never committed. -->
         <meta-data

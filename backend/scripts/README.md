@@ -2,11 +2,26 @@
 
 ## `set_admin_claim.py` (Sprint 5, Prompt 13)
 
-Grants or revokes the `admin` custom claim that gates the manual risk-override
-safety valve. Custom claims can only be set by the Admin SDK (never a client), so
-this is the trusted way to designate an operator. The claim is enforced in
-`firestore.rules` (`overrides/{city}` writes) and used by the app to reveal the
-guarded admin surface.
+Manages the Firebase `admin` custom claim. The Admin API also requires a
+backend-verified passkey session before allowing privileged reads or writes.
+
+For the original ForeSeeMe administrator, inspect the existing account with
+Google user ADC and the explicit project first. Enter the original address
+from trusted records in the local operator shell.
+
+```powershell
+$env:FORESEE_ADMIN_RECOVERY_EMAIL = Read-Host "Original administrator email"
+python backend/scripts/set_admin_claim.py $env:FORESEE_ADMIN_RECOVERY_EMAIL --adc --project foreseeme-83587 --inspect
+```
+
+If the claim is missing or false, compare the inspected UID with prior trusted
+records before you replace `<VERIFIED_UID>` in the authorized recovery command.
+The command preserves existing claims and reads them back. It skips the write
+when `admin: true` is already present.
+
+```powershell
+python backend/scripts/set_admin_claim.py $env:FORESEE_ADMIN_RECOVERY_EMAIL --adc --project foreseeme-83587 --expected-uid '<VERIFIED_UID>'
+```
 
 ```bash
 # grant (by uid or email):
@@ -15,9 +30,9 @@ GOOGLE_APPLICATION_CREDENTIALS=/path/sa.json python backend/scripts/set_admin_cl
 GOOGLE_APPLICATION_CREDENTIALS=/path/sa.json python backend/scripts/set_admin_claim.py operator@example.com --revoke
 ```
 
-The user must refresh their ID token (sign out/in) for the change to take effect;
-the app force-refreshes the token when reading the claim. See
-`docs/admin_override.md` for the full override design.
+The user must obtain a fresh ID token for claim changes. See the
+[administrator evaluation runbook](../../docs/admin_free_evaluation_runbook.md)
+for passkey setup and physical-device verification.
 
 ## `seed_risk_estimates.py`
 

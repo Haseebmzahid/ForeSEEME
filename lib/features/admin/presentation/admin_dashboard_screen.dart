@@ -23,7 +23,7 @@ class AdminDashboardScreen extends ConsumerWidget {
           child: AdminReadError(
             message: 'Could not verify the administrator session.',
             error: error,
-            retry: () => ref.invalidate(isAdminProvider),
+            retry: () => retryAdminAuthorization(ref),
           ),
         ),
         data: (isAdmin) =>
@@ -40,6 +40,7 @@ class _DashboardBody extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return RefreshIndicator(
       onRefresh: () async {
+        ref.invalidate(adminDashboardDataProvider);
         final requests = [
           ref.refresh(jobHeartbeatsProvider.future),
           ref.refresh(alertVolumeProvider.future),

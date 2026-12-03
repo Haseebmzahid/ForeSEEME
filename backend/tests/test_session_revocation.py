@@ -186,7 +186,7 @@ def test_external_cutoff_write_preserves_confirmation_and_never_lowers_cutoff(lo
 def test_firebase_accepting_a_refreshed_old_session_is_insufficient(logout, monkeypatch):
     assert logout.post().status_code == 204
     logout.clients["old"].update(
-        iat=102, admin=True, firebase={"sign_in_second_factor": "totp"},
+        iat=102, admin=True, admin_mfa=True, admin_mfa_at=80,
     )
     monkeypatch.setattr(admin_api, "time", SimpleNamespace(time=lambda: 102))
     headers = {"Authorization": "Bearer old"}

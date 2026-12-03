@@ -20,11 +20,12 @@ try {
       deepLink: '/home', createdAt: serverTimestamp(), read: false,
     });
   });
+  const now = Math.floor(Date.now() / 1000);
   const contexts = [
     env.authenticatedContext('alice', {email_verified: true}),
     env.authenticatedContext('bob', {email_verified: true}),
     env.authenticatedContext('pretend', {email_verified: true, admin: true}),
-    env.authenticatedContext('operator', {admin: true, firebase: {sign_in_second_factor: 'totp'}}),
+    env.authenticatedContext('operator', {admin: true, admin_mfa: true, admin_mfa_at: now, auth_time: now}),
     env.unauthenticatedContext(),
   ];
   for (const [index, context] of contexts.entries()) {

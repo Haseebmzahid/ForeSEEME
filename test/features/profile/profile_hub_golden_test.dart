@@ -8,6 +8,7 @@ import 'package:google_fonts/google_fonts.dart';
 
 import 'package:fyp_foreseeme/core/theme/foreseeme_theme.dart';
 import 'package:fyp_foreseeme/core/utils/either.dart';
+import 'package:fyp_foreseeme/features/admin/data/repositories/firebase_admin_repository.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/admin_providers.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/models/notification_preferences.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/repositories/notification_preferences_repository.dart';
@@ -103,7 +104,9 @@ Widget _host({required Brightness brightness, required double textScale}) =>
             ),
           ]),
         ),
-        isAdminProvider.overrideWith((ref) async => true),
+        adminAuthorizationProvider.overrideWith(
+          (ref) async => AdminSessionStatus.elevated,
+        ),
         notificationPreferencesRepositoryProvider.overrideWithValue(_Prefs()),
       ],
       child: MaterialApp(

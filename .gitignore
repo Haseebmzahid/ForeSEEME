@@ -150,6 +150,7 @@ temp/
 **/.gradle/**
 **/.pub-cache/**
 backend/secure/
+# Keep Firebase credentials and local Hosting trust files out of Git.
 *.json
 
 # The blanket `*.json` above exists to keep service-account credentials out of

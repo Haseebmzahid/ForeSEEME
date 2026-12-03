@@ -6,7 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/admin_content_screen.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/admin_providers.dart';
 import 'package:fyp_foreseeme/features/resources/domain/models/resource_article.dart';
-import 'package:fyp_foreseeme/features/resources/presentation/resources_providers.dart';
+import 'package:fyp_foreseeme/features/admin/presentation/admin_content_providers.dart';
 
 const _article1 = ResourceArticle(
   id: 'extreme-heat',
@@ -78,7 +78,7 @@ void main() {
   ) async {
     await _pump(tester, [
       isAdminProvider.overrideWith((ref) async => true),
-      resourceArticlesAsyncProvider.overrideWith((ref) async => const []),
+      adminArticlesProvider.overrideWith((ref) async => const []),
     ]);
 
     expect(find.text('No articles yet'), findsOneWidget);
@@ -90,7 +90,7 @@ void main() {
   ) async {
     await _pump(tester, [
       isAdminProvider.overrideWith((ref) async => true),
-      resourceArticlesAsyncProvider.overrideWith(
+      adminArticlesProvider.overrideWith(
         (ref) async => const [_article1, _article2],
       ),
     ]);
@@ -104,7 +104,7 @@ void main() {
   testWidgets('"Add article" navigates to the add route', (tester) async {
     await _pump(tester, [
       isAdminProvider.overrideWith((ref) async => true),
-      resourceArticlesAsyncProvider.overrideWith((ref) async => const []),
+      adminArticlesProvider.overrideWith((ref) async => const []),
     ]);
 
     await tester.tap(find.text('Add article'));
@@ -118,7 +118,7 @@ void main() {
   ) async {
     await _pump(tester, [
       isAdminProvider.overrideWith((ref) async => true),
-      resourceArticlesAsyncProvider.overrideWith((ref) async => const [_article1]),
+      adminArticlesProvider.overrideWith((ref) async => const [_article1]),
     ]);
 
     await tester.tap(find.text('Staying safe in extreme heat'));

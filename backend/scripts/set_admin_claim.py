@@ -11,8 +11,8 @@ Safety / configuration (GOLDEN_RULES #7 — no secrets in source):
 - Against the Auth emulator, set ``FIREBASE_AUTH_EMULATOR_HOST`` instead; the
   project id comes from ``FIREBASE_PROJECT_ID`` / ``GCLOUD_PROJECT``.
 
-The user must sign out / refresh their ID token for a new claim to take effect
-(the app force-refreshes the token when reading the claim).
+The user must obtain a fresh Firebase ID token for a changed claim to take
+effect. ForeSeeMe also requires backend passkey verification.
 
 Run:
     # grant (by uid or email):
@@ -25,6 +25,8 @@ See backend/scripts/README.md for the full, safe procedure.
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
 import os
 import sys
@@ -32,10 +34,16 @@ import time
 from pathlib import Path
 
 import firebase_admin
-from firebase_admin import auth, credentials, firestore
+from firebase_admin import auth, credentials, exceptions, firestore
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("set_admin_claim")
+
+RECOVERY_PROJECT = "foreseeme-83587"
+
+
+class RecoveryError(ValueError):
+    """A diagnostic that is safe to print to the operator."""
 
 
 def _init_app() -> None:
@@ -108,16 +116,136 @@ def set_admin(identifier: str, *, grant: bool) -> None:
         logger.info("Refresh tokens revoked and Firestore session cutoff recorded.")
 
 
+def _recovery_app(project: str):
+    if project != RECOVERY_PROJECT:
+        raise RecoveryError("Select the explicit ForeSeeMe recovery project.")
+    if any(os.getenv(key) for key in (
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "FIREBASE_AUTH_EMULATOR_HOST",
+        "FIRESTORE_EMULATOR_HOST",
+    )):
+        raise RecoveryError("ADC recovery requires local Google ADC and no emulator.")
+    if any(os.getenv(key) not in (None, project) for key in (
+        "FIREBASE_PROJECT_ID", "GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+    )):
+        raise RecoveryError("Project environment conflicts with the recovery project.")
+    from google.auth import _cloud_sdk
+    from google.oauth2.credentials import Credentials
+
+    if not Path(_cloud_sdk.get_application_default_credentials_path()).is_file():
+        raise RecoveryError("Complete the Google Cloud ADC consent prompt first.")
+    credential = credentials.ApplicationDefault()
+    resolved = credential.get_credential()
+    if (not isinstance(resolved, Credentials)
+            or credential.project_id not in (None, project)
+            or resolved.quota_project_id != project):
+        raise RecoveryError("Use Google user ADC with the ForeSeeMe quota project.")
+    app = firebase_admin.initialize_app(
+        credential, {"projectId": project, "httpTimeout": 12},
+        name="foreseeme-admin-recovery",
+    )
+    if app.project_id != project:
+        firebase_admin.delete_app(app)
+        raise RecoveryError("Firebase Admin SDK resolved a different project.")
+    return app
+
+
+def _verify_recovery_identity(user, uid: str, email: str):
+    if (not uid or user.uid != uid or user.email != email
+            or not user.email_verified or user.disabled
+            or getattr(user, "tenant_id", None)):
+        raise RecoveryError("Account identity, verification or disabled state conflicts.")
+
+
+def _recover_existing(app, *, email: str, expected_uid: str | None, inspect_only: bool):
+    user = auth.get_user_by_email(email, app=app)
+    uid = expected_uid or user.uid
+    _verify_recovery_identity(user, uid, email)
+    user = auth.get_user(uid, app=app)
+    _verify_recovery_identity(user, uid, email)
+    claims = dict(user.custom_claims or {})
+    action = "read-only"
+    if not inspect_only:
+        if claims.get("admin") is True:
+            action = "already-present"
+        else:
+            claims["admin"] = True
+            auth.set_custom_user_claims(uid, claims, app=app)
+            action = "restored"
+        user = auth.get_user(uid, app=app)
+        _verify_recovery_identity(user, uid, email)
+        verified = user.custom_claims or {}
+        if verified.get("admin") is not True or verified != claims:
+            raise RecoveryError("Claim read-back conflicts. Inspect the account before retrying.")
+    print(json.dumps({
+        "projectId": app.project_id,
+        "uid": user.uid,
+        "email": user.email,
+        "emailVerified": user.email_verified,
+        "disabled": user.disabled,
+        "providers": [provider.provider_id for provider in user.provider_data],
+        "adminClaim": claims.get("admin") is True,
+        "adminClaimPresent": "admin" in claims,
+        "unrelatedClaimCount": len(claims.keys() - {"admin"}),
+        # The Python Admin SDK does not expose the factor list on UserRecord.
+        # Read only factor types from its Identity Toolkit response.
+        "firebaseSecondFactors": [
+            "phone" if "phoneInfo" in factor else "totp" if "totpInfo" in factor else "unknown"
+            for factor in user._data.get("mfaInfo", [])
+        ],
+        "createdAtMs": user.user_metadata.creation_timestamp,
+        "lastSignInAtMs": user.user_metadata.last_sign_in_timestamp,
+        "lastRefreshAtMs": user.user_metadata.last_refresh_timestamp,
+        "action": action,
+    }))
+
+
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    args = [a for a in argv if not a.startswith("--")]
-    if len(args) != 1:
+    parser = argparse.ArgumentParser(description="Manage a Firebase admin claim.")
+    parser.add_argument("identifier", help="Firebase UID or exact email")
+    parser.add_argument("--revoke", action="store_true")
+    parser.add_argument("--adc", action="store_true", help="Original administrator recovery")
+    parser.add_argument("--project")
+    parser.add_argument("--inspect", action="store_true", help="Read the original account only")
+    parser.add_argument("--expected-uid", help="Previously verified original Firebase UID")
+    args = parser.parse_args(argv)
+    if not args.adc:
+        if args.project or args.inspect or args.expected_uid:
+            parser.error("--project, --inspect and --expected-uid require --adc")
+        set_admin(args.identifier, grant=not args.revoke)
+        return 0
+    recovery_email = os.getenv("FORESEE_ADMIN_RECOVERY_EMAIL", "").strip()
+    if (not recovery_email or args.identifier != recovery_email
+            or args.revoke or args.project != RECOVERY_PROJECT
+            or (not args.inspect and not args.expected_uid)):
+        parser.error("ADC recovery requires FORESEE_ADMIN_RECOVERY_EMAIL, the matching email, "
+                     "the explicit project and a verified UID before any write.")
+    try:
+        app = _recovery_app(args.project)
+        try:
+            _recover_existing(app, email=recovery_email, expected_uid=args.expected_uid,
+                              inspect_only=args.inspect)
+        finally:
+            firebase_admin.delete_app(app)
+    except auth.UserNotFoundError:
+        logger.error("The original account was not found. Recovery stopped.")
+        return 1
+    except exceptions.PermissionDeniedError:
         logger.error(
-            "usage: python backend/scripts/set_admin_claim.py <uid|email> [--revoke]"
+            "Firebase denied access. Check firebaseauth.users.get for inspection "
+            "and firebaseauth.users.update if an authorized claim restoration is needed."
         )
-        return 2
-    grant = "--revoke" not in argv
-    set_admin(args[0], grant=grant)
+        return 1
+    except RecoveryError as error:
+        logger.error("Recovery stopped. %s", error)
+        return 1
+    except Exception as error:
+        logger.error(
+            "Recovery stopped (%s). Check the project, ADC authorization and the original account identity.",
+            type(error).__name__,
+        )
+        return 1
     return 0
 
 

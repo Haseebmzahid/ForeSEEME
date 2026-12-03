@@ -56,7 +56,9 @@ async function check(name, fn) {
 
 const alice = testEnv.authenticatedContext('alice', { email: 'alice@example.com', email_verified: true }).firestore();
 const bob = testEnv.authenticatedContext('bob', { email_verified: true }).firestore();
-const admin = testEnv.authenticatedContext('op', { admin: true, firebase: { sign_in_second_factor: 'totp' } }).firestore();
+const now = Math.floor(Date.now() / 1000);
+const elevated = {admin: true, admin_mfa: true, admin_mfa_at: now, auth_time: now};
+const admin = testEnv.authenticatedContext('op', elevated).firestore();
 const passwordAdmin = testEnv.authenticatedContext('password-admin', { admin: true }).firestore();
 const anon = testEnv.unauthenticatedContext().firestore();
 
@@ -581,7 +583,7 @@ await testEnv.withSecurityRulesDisabled(async (context) => {
   await setDoc(doc(db, 'sessionRevocations/alice/logoutIntents/100'), {
     throughAuthTime: 100,
   });
-  await setDoc(doc(db, 'sessionRevocations/op'), { throughAuthTime: 100 });
+  await setDoc(doc(db, 'sessionRevocations/revoked-operator'), { throughAuthTime: now });
 });
 const oldAlice = testEnv.authenticatedContext('alice', { auth_time: 100, email_verified: true }).firestore();
 const newAlice = testEnv.authenticatedContext('alice', { auth_time: 101, email_verified: true }).firestore();
@@ -605,9 +607,10 @@ await check('session: revoked owner cannot read private profile data', () =>
 await check('session: revoked owner cannot write', () =>
   assertFails(updateDoc(doc(oldAlice, 'users/alice'), { notificationPreferences: { highRiskAlerts: false } })),
 );
-await check('session: revoked MFA administrator cannot read admin data', () =>
-  assertFails(getDoc(doc(admin, 'adminActivityLog/log1'))),
-);
+await check('session: revoked passkey administrator cannot read admin data', () => {
+  const revoked = testEnv.authenticatedContext('revoked-operator', elevated).firestore();
+  return assertFails(getDoc(doc(revoked, 'adminActivityLog/log1')));
+});
 await check('session: new sign-in can read own profile', () =>
   assertSucceeds(getDoc(doc(newAlice, 'users/alice/profile/alice'))),
 );
@@ -687,6 +690,44 @@ await check('default-deny: authed write of unmatched collection denied', () =>
 await check('default-deny: unauthenticated access denied', () =>
   assertFails(getDoc(doc(anon, 'unmatchedCollection/x1'))),
 );
+
+await check('admin passkey reads require both claims and a fresh assertion', async () => {
+  for (const claims of [
+    {admin: true, auth_time: now, firebase: {sign_in_second_factor: 'totp'}},
+    {...elevated, admin: false},
+    {...elevated, auth_time: now - 300, admin_mfa_at: now - 300, iat: now},
+    {...elevated, admin_mfa_at: now - 300, iat: now},
+  ]) {
+    const db = testEnv.authenticatedContext('denied-operator', claims).firestore();
+    await assertFails(getDoc(doc(db, 'jobHeartbeats/compute_risk')));
+  }
+  await assertSucceeds(getDoc(doc(admin, 'jobHeartbeats/compute_risk')));
+});
+await check('admin passkey issue time predates logout or credential revocation', async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), 'sessionRevocations/logged-out'), {throughAuthTime: now - 1});
+    await setDoc(doc(context.firestore(), 'adminPasskeyAccounts/passkey-revoked'), {revokedThrough: now - 1});
+  });
+  for (const uid of ['logged-out', 'passkey-revoked']) {
+    const db = testEnv.authenticatedContext(uid, {...elevated, admin_mfa_at: now - 1}).firestore();
+    await assertFails(getDoc(doc(db, 'jobHeartbeats/compute_risk')));
+  }
+});
+await check('clients cannot read, list, create, update or delete passkey storage', async () => {
+  for (const name of ['adminPasskeyAccounts', 'adminPasskeyCredentials', 'adminPasskeyChallenges']) {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), name, 'op'), {uid: 'op'});
+    });
+    for (const db of [admin, alice, anon]) {
+      const reference = doc(db, name, 'op');
+      await assertFails(getDoc(reference));
+      await assertFails(getDocs(collection(db, name)));
+      await assertFails(setDoc(doc(db, name, 'new'), {uid: 'op'}));
+      await assertFails(updateDoc(reference, {uid: 'other'}));
+      await assertFails(deleteDoc(reference));
+    }
+  }
+});
 
 await testEnv.cleanup();
 

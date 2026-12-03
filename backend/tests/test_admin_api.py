@@ -9,22 +9,8 @@ from app.jobs.account_metrics import account_metrics, account_projection
 
 client = TestClient(admin_api.app, base_url="https://testserver")
 NOW = 1_800_000_000
-ADMIN = {"uid": "operator", "admin": True, "auth_time": NOW,
-         "firebase": {"sign_in_second_factor": "totp"}}
-
-
-@pytest.mark.parametrize(("changes", "status", "code"), [
-    ({"admin": False}, 403, "admin_required"),
-    ({"firebase": {}}, 403, "mfa_required"),
-    ({"auth_time": NOW - 301}, 403, "recent_sign_in_required"),
-    ({"auth_time": NOW + 31}, 403, "recent_sign_in_required"),
-])
-def test_claims(changes, status, code, monkeypatch):
-    monkeypatch.setattr(admin_api.auth, "verify_id_token", lambda *a, **k: {**ADMIN, **changes})
-    with pytest.raises(admin_api.HTTPException) as failure:
-        admin_api.verify_admin("test-token", now=NOW)
-    assert failure.value.status_code == status
-    assert failure.value.detail == {"code": code}
+ADMIN = {"uid": "operator", "admin": True, "auth_time": NOW, "email_verified": True,
+         "firebase": {"sign_in_provider": "password"}}
 
 
 @pytest.mark.parametrize("error", [admin_api.auth.InvalidIdTokenError, admin_api.auth.RevokedIdTokenError])
@@ -34,7 +20,7 @@ def test_invalid_or_revoked(error, monkeypatch):
         raise error("invalid")
     monkeypatch.setattr(admin_api.auth, "verify_id_token", verify)
     with pytest.raises(admin_api.HTTPException) as failure:
-        admin_api.verify_admin("test-token", now=NOW)
+        admin_api.verify_session_token("test-token")
     assert failure.value.status_code == 401
 
 
@@ -43,34 +29,36 @@ def test_verified_admin(monkeypatch):
         assert token == "test-token" and check_revoked
         return ADMIN
     monkeypatch.setattr(admin_api.auth, "verify_id_token", verify)
-    assert admin_api.verify_admin("test-token", now=NOW) == ADMIN
+    assert admin_api.verify_session_token("test-token") == ADMIN
 
 
-@pytest.mark.parametrize(("cutoff", "live_role", "factor", "error"), [
-    pytest.param(None, True, "totp", None, id="active-totp-session"),
-    pytest.param(NOW - 1, True, "phone", None, id="new-phone-session"),
-    pytest.param(NOW, True, "totp", (401, "invalid_session"), id="at-cutoff"),
-    pytest.param(NOW + 1, True, "totp", (401, "invalid_session"), id="before-cutoff"),
-    pytest.param(None, False, "totp", (403, "admin_required"), id="live-role-removed"),
+@pytest.mark.parametrize(("cutoff", "live_role", "error"), [
+    pytest.param(None, True, None, id="active-passkey-session"),
+    pytest.param(NOW - 1, True, None, id="new-passkey-session"),
+    pytest.param(NOW, True, (401, "invalid_session"), id="at-cutoff"),
+    pytest.param(NOW + 1, True, (401, "invalid_session"), id="before-cutoff"),
+    pytest.param(None, False, (403, "admin_required"), id="live-role-removed"),
 ])
 def test_admin_authorize_enforces_cutoff_and_live_role(
-    cutoff, live_role, factor, error, monkeypatch,
+    cutoff, live_role, error, monkeypatch,
 ):
-    claims = {**ADMIN, "firebase": {"sign_in_second_factor": factor}}
-    snapshot = SimpleNamespace(exists=cutoff is not None,
-                               to_dict=lambda: {"throughAuthTime": cutoff})
+    claims = ADMIN
+    snapshot = SimpleNamespace(to_dict=lambda: {"throughAuthTime": cutoff} if cutoff is not None else None)
 
     def document(uid):
         assert uid == claims["uid"]
         return SimpleNamespace(get=lambda *, timeout: snapshot)
 
     def collection(name):
-        assert name == "sessionRevocations"
-        return SimpleNamespace(document=document)
+        if name == "sessionRevocations":
+            return SimpleNamespace(document=document)
+        assert name == "adminPasskeyAccounts"
+        return SimpleNamespace(document=lambda _: SimpleNamespace(
+            get=lambda **_: SimpleNamespace(to_dict=lambda: None)))
 
     db = SimpleNamespace(collection=collection)
     monkeypatch.setattr(admin_api, "db_client", lambda: db)
-    monkeypatch.setattr(admin_api, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(admin_api.time, "time", lambda: NOW)
 
     def verify(token, *, check_revoked):
         assert token == "operator-token" and check_revoked is True
@@ -78,10 +66,16 @@ def test_admin_authorize_enforces_cutoff_and_live_role(
 
     monkeypatch.setattr(admin_api.auth, "verify_id_token", verify)
     monkeypatch.setattr(admin_api.auth, "get_user",
-                        lambda uid: SimpleNamespace(custom_claims={"admin": live_role}))
+                        lambda uid: SimpleNamespace(custom_claims={"admin": live_role}, disabled=False, email_verified=True))
     rate_calls = []
-    monkeypatch.setattr(admin_api, "rate_limit", lambda *args: rate_calls.append(args))
-    request = SimpleNamespace(headers={"authorization": "Bearer operator-token"})
+    monkeypatch.setattr(admin_api, "rate_limit", lambda *args, **kwargs: rate_calls.append(args))
+    registry = admin_api.AdminSessions()
+    monkeypatch.setattr(admin_api, "admin_sessions", registry)
+    context = admin_api.session_context(claims)
+    handle = registry.bind(context)
+    registry.inspect(registry.digest(handle), context, verified=NOW)
+    request = SimpleNamespace(method="POST", headers={"authorization": "Bearer operator-token",
+                                                       admin_api.SESSION_HEADER: handle})
 
     if error is None:
         assert admin_api.authorize(request) == (db, claims)

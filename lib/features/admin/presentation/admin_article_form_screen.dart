@@ -113,7 +113,7 @@ class _AdminArticleFormScreenState
         child: AdminReadError(
           message: 'Could not verify the administrator session.',
           error: session.error!,
-          retry: () => ref.invalidate(isAdminProvider),
+          retry: () => retryAdminAuthorization(ref),
         ),
       );
     }

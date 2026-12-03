@@ -99,6 +99,30 @@ def test_project_mismatch_is_rejected(monkeypatch, isolated):
     assert isolated.constructor.call_count == 1
 
 
+def test_wif_requires_the_explicit_federated_signer(monkeypatch, isolated):
+    from google.auth.identity_pool import Credentials
+
+    provider = "projects/123/locations/global/workloadIdentityPools/pool/providers/render"
+    signer = "runtime@demo-runtime.iam.gserviceaccount.com"
+    monkeypatch.setenv("FIRESTORE_AUTH_MODE", "wif")
+    monkeypatch.setenv("GCP_WORKLOAD_IDENTITY_PROVIDER", provider)
+    monkeypatch.setenv("GCP_SERVICE_ACCOUNT_EMAIL", signer)
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "render-federation.json")
+    with pytest.raises(ValueError, match="WIF impersonation credential"):
+        firestore_runtime.get_firestore_client()
+    isolated.adc.return_value = (Credentials(
+        audience=f"//iam.googleapis.com/{provider}",
+        subject_token_type="urn:ietf:params:oauth:token-type:jwt",
+        token_url="https://sts.googleapis.com/v1/token",
+        credential_source={"file": "render-oidc-token"},
+        service_account_impersonation_url=(
+            f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{signer}:generateAccessToken"
+        ),
+    ), "demo-runtime")
+    firestore_runtime.get_firestore_client()
+    assert firebase_admin.get_app().options.get("serviceAccountId") is None
+
+
 def test_adc_failure_never_constructs_client(isolated):
     isolated.adc.side_effect = DefaultCredentialsError("Mock ADC unavailable")
     with pytest.raises(DefaultCredentialsError, match="Mock ADC unavailable"):

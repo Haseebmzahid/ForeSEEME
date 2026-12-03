@@ -6,6 +6,7 @@ import '../../domain/models/second_factor_challenge.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:fyp_foreseeme/core/utils/either.dart';
+import 'package:fyp_foreseeme/features/admin/data/admin_passkey_session.dart';
 import 'package:fyp_foreseeme/features/auth/domain/exceptions/auth_exception.dart';
 import 'package:fyp_foreseeme/features/auth/domain/models/user_model.dart';
 import 'package:fyp_foreseeme/features/auth/domain/repositories/auth_repository.dart';
@@ -16,16 +17,19 @@ class FirebaseAuthRepository implements AuthRepository {
   final Future<void> Function(String)? _revokeSessions;
   final Future<void> Function(String uid, String bearer)?
   _unregisterNotifications;
+  final Future<void> Function(firebase_auth.User)? _prepareAdminSession;
   final Map<String, DateTime> _verificationRequestedAt = {};
 
   FirebaseAuthRepository({
     firebase_auth.FirebaseAuth? firebaseAuth,
     GoogleSignIn? googleSignIn,
     Future<void> Function(String)? revokeSessions,
+    Future<void> Function(firebase_auth.User)? prepareAdminSession,
     Future<void> Function(String uid, String bearer)? unregisterNotifications,
   }) : _firebaseAuth = firebaseAuth ?? firebase_auth.FirebaseAuth.instance,
        _googleSignIn = googleSignIn ?? GoogleSignIn(),
        _revokeSessions = revokeSessions,
+       _prepareAdminSession = prepareAdminSession,
        _unregisterNotifications = unregisterNotifications;
 
   @override
@@ -33,6 +37,7 @@ class FirebaseAuthRepository implements AuthRepository {
     return _firebaseAuth
         .userChanges()
         .asyncMap((user) async {
+          AdminPasskeySession.instance.observe(user?.uid);
           if (user == null) return null;
           var verified = false;
           if (user.emailVerified) {
@@ -50,6 +55,7 @@ class FirebaseAuthRepository implements AuthRepository {
             }
           }
           if (_firebaseAuth.currentUser?.uid != user.uid) return null;
+          if (verified) unawaited(_bindAdminIfNeeded(user));
           return UserModel.fromFirebaseUser(user, emailVerified: verified);
         })
         .distinct((previous, next) {
@@ -70,9 +76,7 @@ class FirebaseAuthRepository implements AuthRepository {
   }
 
   @override
-  Future<Either<AuthException, void>> sendEmailVerification(
-    String uid,
-  ) async {
+  Future<Either<AuthException, void>> sendEmailVerification(String uid) async {
     final user = _firebaseAuth.currentUser;
     if (user == null || user.uid != uid || user.emailVerified) {
       return const Left(
@@ -114,7 +118,9 @@ class FirebaseAuthRepository implements AuthRepository {
       if (refreshed == null || refreshed.uid != uid) {
         return const Left(AuthException('This sign-in session has ended.'));
       }
-      return Right(refreshed.emailVerified && await _hasVerifiedToken(refreshed));
+      return Right(
+        refreshed.emailVerified && await _hasVerifiedToken(refreshed),
+      );
     } catch (_) {
       return const Left(
         AuthException(
@@ -154,9 +160,11 @@ class FirebaseAuthRepository implements AuthRepository {
       try {
         await user.updateDisplayName(name);
       } catch (_) {
-        return const Left(AuthException(
-          'Your account was created, but your name could not be saved. You can request a verification email here.',
-        ));
+        return const Left(
+          AuthException(
+            'Your account was created, but your name could not be saved. You can request a verification email here.',
+          ),
+        );
       }
 
       final updatedUser = _firebaseAuth.currentUser ?? user;
@@ -164,8 +172,7 @@ class FirebaseAuthRepository implements AuthRepository {
     } on firebase_auth.FirebaseAuthException catch (e) {
       final message = switch (e.code) {
         'invalid-email' => 'Enter a valid email address.',
-        'weak-password' =>
-          'This password does not meet the password policy.',
+        'weak-password' => 'This password does not meet the password policy.',
         _ => _safeError(
           e.code,
           'Could not create an account. Try again, sign in, or reset your password.',
@@ -193,6 +200,7 @@ class FirebaseAuthRepository implements AuthRepository {
       if (user == null) {
         return const Left(AuthException('Sign-in could not be completed.'));
       }
+      _signedIn(user);
       return Right(UserModel.fromFirebaseUser(user));
     } on firebase_auth.FirebaseAuthMultiFactorException catch (e) {
       return Left(_challenge(e));
@@ -236,9 +244,12 @@ class FirebaseAuthRepository implements AuthRepository {
       final user = userCredential.user;
 
       if (user == null) {
-        return const Left(AuthException('Google sign-in failed. Please try again.'));
+        return const Left(
+          AuthException('Google sign-in failed. Please try again.'),
+        );
       }
 
+      _signedIn(user);
       return Right(UserModel.fromFirebaseUser(user));
     } on firebase_auth.FirebaseAuthMultiFactorException catch (e) {
       return Left(_challenge(e));
@@ -254,6 +265,19 @@ class FirebaseAuthRepository implements AuthRepository {
         AuthException('Google sign-in failed. Please try again.'),
       );
     }
+  }
+
+  Future<void> _bindAdminIfNeeded(firebase_auth.User user) async {
+    try {
+      await _prepareAdminSession?.call(user);
+    } on Object {
+      // The admin entry point reports binding failures and offers a retry.
+    }
+  }
+
+  void _signedIn(firebase_auth.User user) {
+    unawaited(AdminPasskeySession.instance.clear());
+    unawaited(_bindAdminIfNeeded(user));
   }
 
   String _safeError(String code, String fallback) => switch (code) {
@@ -275,6 +299,7 @@ class FirebaseAuthRepository implements AuthRepository {
       if (user == null) {
         throw const AuthException('Sign-in could not be completed.');
       }
+      _signedIn(user);
       return UserModel.fromFirebaseUser(user);
     }
 
@@ -336,6 +361,10 @@ class FirebaseAuthRepository implements AuthRepository {
     var revocationConfirmed = true;
     var notificationsConfirmed = true;
     final user = _firebaseAuth.currentUser;
+    final clearElevated = AdminPasskeySession.instance.clear().then(
+      (_) => true,
+      onError: (Object _) => false,
+    );
     if (user != null) {
       try {
         final revoke = _revokeSessions;
@@ -362,6 +391,7 @@ class FirebaseAuthRepository implements AuthRepository {
       if (currentUid == null || currentUid == user?.uid) {
         await Future.wait([_firebaseAuth.signOut(), _googleSignIn.signOut()]);
       }
+      if (!await clearElevated) throw StateError('Elevated sign-out failed');
     } on Object {
       return Left(
         AuthException(
@@ -397,12 +427,7 @@ class FirebaseAuthRepository implements AuthRepository {
       await _firebaseAuth.sendPasswordResetEmail(email: email);
       return const Right(null);
     } on firebase_auth.FirebaseAuthException catch (e) {
-      return Left(
-        AuthException(
-          'Could not request a password reset.',
-          e.code,
-        ),
-      );
+      return Left(AuthException('Could not request a password reset.', e.code));
     } catch (_) {
       return const Left(AuthException('Could not request a password reset.'));
     }

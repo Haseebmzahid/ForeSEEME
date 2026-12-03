@@ -5,9 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fyp_foreseeme/features/admin/data/repositories/admin_api_client.dart';
 import 'fake_admin_api.dart';
-import 'package:fyp_foreseeme/features/admin/domain/repositories/admin_repository.dart';
+import 'package:fyp_foreseeme/features/admin/data/repositories/firebase_admin_repository.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/admin_providers.dart';
-import 'package:fyp_foreseeme/features/auth/presentation/auth_providers.dart';
 import 'package:fyp_foreseeme/features/risk/data/repositories/firestore_risk_override_repository.dart';
 import 'package:fyp_foreseeme/features/risk/domain/models/risk_estimate_model.dart';
 import 'package:fyp_foreseeme/features/risk/domain/models/risk_override.dart';
@@ -65,13 +64,6 @@ class _FakeOverrideRepo implements RiskOverrideRepository {
     final existing = store[city];
     if (existing != null) store[city] = existing.copyWith(active: false);
   }
-}
-
-class _FakeAdmin implements AdminRepository {
-  final bool admin;
-  _FakeAdmin(this.admin);
-  @override
-  Future<bool> isCurrentUserAdmin() async => admin;
 }
 
 const _cardHost = MaterialApp(
@@ -272,11 +264,10 @@ void main() {
 
   // ── Admin gate ─────────────────────────────────────────────────────────────
   group('isAdminProvider', () {
-    Future<bool> read(AdminRepository admin) async {
+    Future<bool> read(AdminSessionStatus status) async {
       final container = ProviderContainer(
         overrides: [
-          adminRepositoryProvider.overrideWithValue(admin),
-          authStateProvider.overrideWith((ref) => Stream.value(null)),
+          adminAuthorizationProvider.overrideWith((ref) async => status),
         ],
       );
       addTearDown(container.dispose);
@@ -284,20 +275,15 @@ void main() {
     }
 
     test('true for an admin user', () async {
-      expect(await read(_FakeAdmin(true)), isTrue);
+      expect(await read(AdminSessionStatus.elevated), isTrue);
     });
 
     test('false for a normal user', () async {
-      expect(await read(_FakeAdmin(false)), isFalse);
+      expect(await read(AdminSessionStatus.nonAdmin), isFalse);
     });
 
     test('surfaces authorization lookup failure', () async {
-      await expectLater(read(_ThrowingAdmin()), throwsException);
+      await expectLater(read(AdminSessionStatus.unavailable), throwsException);
     });
   });
-}
-
-class _ThrowingAdmin implements AdminRepository {
-  @override
-  Future<bool> isCurrentUserAdmin() async => throw Exception('token error');
 }

@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import 'package:fyp_foreseeme/core/theme/foreseeme_theme.dart';
 import 'package:fyp_foreseeme/core/utils/either.dart';
+import 'package:fyp_foreseeme/features/admin/data/repositories/firebase_admin_repository.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/admin_providers.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/models/notification_preferences.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/repositories/notification_preferences_repository.dart';
@@ -138,6 +139,7 @@ Widget _host({
   HealthProfileException? profileError,
   List<MedicationModel> medications = const [],
   bool isAdmin = false,
+  Future<AdminSessionStatus> Function()? checkAuthorization,
   NotificationPreferencesRepository? preferences,
   Brightness brightness = Brightness.dark,
   double textScale = 1.0,
@@ -158,7 +160,12 @@ Widget _host({
         ),
       ),
       medicationsStreamProvider.overrideWith((ref) => Stream.value(medications)),
-      isAdminProvider.overrideWith((ref) async => isAdmin),
+      adminAuthorizationProvider.overrideWith((ref) async {
+        if (checkAuthorization != null) return checkAuthorization();
+        return isAdmin
+            ? AdminSessionStatus.elevated
+            : AdminSessionStatus.nonAdmin;
+      }),
       notificationPreferencesRepositoryProvider.overrideWithValue(
         preferences ??
             _RecordingPreferencesRepository(
@@ -441,6 +448,71 @@ _host(profile: _profile(), isAdmin: true));
       expect(find.text('ADMIN PANEL'), findsOneWidget);
       expect(find.text('OPERATOR'), findsOneWidget);
     });
+
+    testWidgets('offers passkey enrollment while the admin panel is locked', (
+      tester,
+    ) async {
+      _surface(tester);
+      await tester.pumpWidget(
+        _host(
+          profile: _profile(),
+          checkAuthorization: () async => AdminSessionStatus.needsEnrollment,
+        ),
+      );
+      await _settle(tester);
+
+      await _scrollTo(tester, find.text('Administrator passkeys'));
+      expect(
+        find.text('Set up a passkey to enable administrator access.'),
+        findsOneWidget,
+      );
+      expect(find.text('ADMIN PANEL'), findsNothing);
+    });
+
+    for (final (status, message) in [
+      (
+        AdminSessionStatus.unavailable,
+        'Administrator authorization is temporarily unavailable.',
+      ),
+      (
+        AdminSessionStatus.serviceUnreachable,
+        'The administrator service is unreachable. Retry when the service is online.',
+      ),
+      (
+        AdminSessionStatus.timedOut,
+        'The administrator authorization request timed out.',
+      ),
+      (
+        AdminSessionStatus.roleVerificationFailed,
+        'The service could not confirm your administrator role.',
+      ),
+    ]) {
+      testWidgets('shows a retry control for ${status.name}', (tester) async {
+        _surface(tester);
+        var attempts = 0;
+        await tester.pumpWidget(
+          _host(
+            profile: _profile(),
+            checkAuthorization: () async =>
+                ++attempts == 1 ? status : AdminSessionStatus.needsEnrollment,
+          ),
+        );
+        await _settle(tester);
+
+        await _scrollTo(tester, find.text('Retry'));
+        await tester.ensureVisible(find.text('Retry'));
+        expect(find.text(message), findsOneWidget);
+        expect(find.text('ADMIN PANEL'), findsNothing);
+        expect(find.text('Administrator passkeys'), findsNothing);
+
+        await tester.tap(find.text('Retry'));
+        await _settle(tester);
+        expect(attempts, 2);
+        expect(find.text(message), findsNothing);
+        expect(find.text('Administrator passkeys'), findsOneWidget);
+        expect(find.text('ADMIN PANEL'), findsNothing);
+      });
+    }
 
     testWidgets('survives a failed profile read without inventing a figure', (
       tester,

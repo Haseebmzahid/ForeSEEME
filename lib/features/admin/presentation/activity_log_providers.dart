@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'admin_providers.dart';
 import 'admin_read.dart';
 
-import 'package:fyp_foreseeme/features/admin/data/repositories/firestore_admin_activity_log_repository.dart';
+import '../data/repositories/api_admin_reads.dart';
 import 'package:fyp_foreseeme/features/admin/domain/models/admin_activity_log_entry.dart';
 import 'package:fyp_foreseeme/features/admin/domain/repositories/admin_activity_log_repository.dart';
 
@@ -11,7 +11,7 @@ import 'package:fyp_foreseeme/features/admin/domain/repositories/admin_activity_
 /// tests/dev), mirroring [systemStatusRepositoryProvider]'s shape.
 final adminActivityLogRepositoryProvider = Provider<AdminActivityLogRepository>(
   (ref) {
-    return FirestoreAdminActivityLogRepository();
+    return ref.watch(adminReadsProvider);
   },
 );
 

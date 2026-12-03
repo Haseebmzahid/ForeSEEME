@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'admin_providers.dart';
 import 'admin_read.dart';
 import 'widgets/not_authorized_view.dart';
+import 'widgets/admin_passkey_dialog.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:fyp_foreseeme/core/theme/foreseeme_theme.dart';
@@ -41,13 +43,24 @@ class AdminShell extends ConsumerWidget {
       ),
       extendBody: true,
       body: session.when(
+        skipLoadingOnRefresh: false,
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (error, _) => Center(
-          child: AdminReadError(
-            message: 'Could not verify the administrator session.',
-            error: error,
-            retry: () => ref.invalidate(isAdminProvider),
-          ),
+          child:
+              error is FirebaseException &&
+                  const {
+                    'passkey-required',
+                    'passkey-expired',
+                  }.contains(error.code)
+              ? FilledButton(
+                  onPressed: () => showAdminPasskeys(context),
+                  child: const Text('Verify administrator passkey'),
+                )
+              : AdminReadError(
+                  message: 'Could not verify the administrator session.',
+                  error: error,
+                  retry: () => retryAdminAuthorization(ref),
+                ),
         ),
         data: (allowed) =>
             allowed ? navigationShell : const NotAuthorizedView(),

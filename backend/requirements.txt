@@ -30,6 +30,7 @@ matplotlib==3.10.8
 # the Admin SDK. Imported lazily — the API service path never needs it, but the
 # unified image runs the job entrypoint too (Cloud Scheduler -> Cloud Run, ADR-002).
 firebase-admin==7.4.0
+webauthn==2.7.0
 
 # Test-only (FastAPI TestClient needs httpx).
 httpx==0.28.1

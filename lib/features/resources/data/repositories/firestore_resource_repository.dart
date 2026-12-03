@@ -31,9 +31,13 @@ import 'package:fyp_foreseeme/features/resources/domain/repositories/resource_re
 /// propagating their errors — this is not a precedent for those.
 class FirestoreResourceRepository implements ResourceRepository {
   final FirebaseFirestore? _firestoreOverride;
+  final bool _serverOnly;
 
-  const FirestoreResourceRepository({FirebaseFirestore? firestore})
-    : _firestoreOverride = firestore;
+  const FirestoreResourceRepository({
+    FirebaseFirestore? firestore,
+    bool serverOnly = false,
+  }) : _firestoreOverride = firestore,
+       _serverOnly = serverOnly;
 
   /// Resolved lazily, not in the constructor: [emergencyContact] never needs
   /// Firestore at all, so a caller that only reads the (synchronous, always
@@ -42,7 +46,8 @@ class FirestoreResourceRepository implements ResourceRepository {
   /// never be forced to touch `FirebaseFirestore.instance` (and fail if
   /// Firebase isn't initialised, e.g. in a widget test that never overrides
   /// this repository) just because it exists on the same class as [articles].
-  FirebaseFirestore get _firestore => _firestoreOverride ?? FirebaseFirestore.instance;
+  FirebaseFirestore get _firestore =>
+      _firestoreOverride ?? FirebaseFirestore.instance;
 
   static const String collectionPath = 'articles';
 
@@ -52,8 +57,10 @@ class FirestoreResourceRepository implements ResourceRepository {
   @override
   Future<List<ResourceArticle>> articles() async {
     try {
-      final snapshot = await _firestore.collection(collectionPath).get();
-      if (snapshot.docs.isEmpty) {
+      final snapshot = await _firestore
+          .collection(collectionPath)
+          .get(_serverOnly ? const GetOptions(source: Source.server) : null);
+      if (snapshot.docs.isEmpty && !_serverOnly) {
         return const StaticResourceRepository().articles();
       }
       return snapshot.docs.map((doc) {
@@ -72,6 +79,7 @@ class FirestoreResourceRepository implements ResourceRepository {
         return ResourceArticle.fromJson(data, id: doc.id);
       }).toList();
     } on Exception {
+      if (_serverOnly) rethrow;
       // See the class doc: a reader who cannot reach the live library still
       // gets the trusted catalogue that shipped with the app, rather than a
       // Resource Center with nothing in it.

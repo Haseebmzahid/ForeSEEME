@@ -8,9 +8,13 @@ import '../../domain/repositories/risk_override_repository.dart';
 /// Reads the per-city Firestore projection. The admin API now owns production writes.
 class FirestoreRiskOverrideRepository implements RiskOverrideRepository {
   final FirebaseFirestore _firestore;
+  final bool _serverOnly;
 
-  FirestoreRiskOverrideRepository({FirebaseFirestore? firestore})
-    : _firestore = firestore ?? FirebaseFirestore.instance;
+  FirestoreRiskOverrideRepository({
+    FirebaseFirestore? firestore,
+    bool serverOnly = false,
+  }) : _firestore = firestore ?? FirebaseFirestore.instance,
+       _serverOnly = serverOnly;
 
   /// Top-level collection holding per-city manual overrides.
   static const String collectionPath = 'overrides';
@@ -20,7 +24,9 @@ class FirestoreRiskOverrideRepository implements RiskOverrideRepository {
 
   @override
   Future<RiskOverride?> getOverride(String city) async {
-    final snapshot = await _doc(city).get();
+    final snapshot = await _doc(
+      city,
+    ).get(_serverOnly ? const GetOptions(source: Source.server) : null);
     final data = snapshot.data();
     if (!snapshot.exists || data == null) return null;
     return modelFromSnapshotData(data);

@@ -14,13 +14,16 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from firebase_admin import auth, firestore
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from app import admin_reads
+from app.admin_sessions import AdminSessions, SESSION_HEADER
+from app.admin_passkeys import PasskeyError, Passkeys, configuration as passkey_configuration
 from app.jobs.account_metrics import account_projection
 from app.jobs.compute_risk import load_cities
 from app.jobs.firestore_runtime import get_firestore_client
@@ -30,14 +33,15 @@ from app.session_revocation import (
 )
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+admin_sessions = AdminSessions()
 logger = logging.getLogger(__name__)
 origins = [value.strip() for value in os.getenv("ADMIN_WEB_ORIGINS", "").split(",") if value.strip()]
 if any(not re.fullmatch(r"https://[^/*?#\s]+", origin) for origin in origins):
     raise RuntimeError("ADMIN_WEB_ORIGINS requires exact HTTPS origins")
 if origins:
     app.add_middleware(
-        CORSMiddleware, allow_origins=origins, allow_methods=["POST"],
-        allow_headers=["Authorization", "Content-Type"],
+        CORSMiddleware, allow_origins=origins, allow_methods=["POST", "GET"],
+        allow_headers=["Authorization", "Content-Type", SESSION_HEADER],
     )
 
 Key = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[^/\x00-\x1f\x7f]+$")]
@@ -114,20 +118,33 @@ def problem(status: int, code: str):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(_request, _exc):
+    if _request.url.path.startswith("/v1/passkeys/"):
+        logger.info("Passkey request failed input validation")
     return JSONResponse(status_code=422, content={"detail": {"code": "invalid_input"}})
 
 
 @app.middleware("http")
 async def transport(request: Request, call_next):
-    if request.url.scheme != "https":
+    cleartext_liveness = (
+        os.getenv("ADMIN_RUNTIME_MODE") != "local_evaluation"
+        and request.method == "GET" and request.url.path == "/healthz"
+    )
+    if request.url.scheme != "https" and not cleartext_liveness:
         return JSONResponse(status_code=400, content={"detail": {"code": "https_required"}})
     if request.method == "POST":
         length = request.headers.get("content-length")
-        if length is None and request.headers.get("content-type"):
+        passkey_json = request.url.path in {
+            "/v1/passkeys/registration/options", "/v1/passkeys/registration/verify",
+            "/v1/passkeys/authentication/verify", "/v1/passkeys/revoke",
+        }
+        if length is None and (request.headers.get("content-type") or passkey_json):
             return JSONResponse(status_code=411, content={"detail": {"code": "length_required"}})
         if length is not None and (not length.isdecimal() or len(length) > 6 or int(length) > 400_000):
             return JSONResponse(status_code=413, content={"detail": {"code": "payload_too_large"}})
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path.startswith("/v1/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def db_client():
@@ -135,8 +152,10 @@ def db_client():
         raise RuntimeError("Auth and Firestore emulator modes must match")
     if os.getenv("FIRESTORE_EMULATOR_HOST") and os.getenv("FIREBASE_PROJECT_ID") != "demo-foreseeme":
         raise RuntimeError("Admin emulator requires demo-foreseeme")
-    if not os.getenv("FIRESTORE_EMULATOR_HOST") and os.getenv("FIRESTORE_AUTH_MODE") != "attached":
-        raise RuntimeError("Admin service requires attached runtime identity")
+    if (os.getenv("ADMIN_RUNTIME_MODE") != "local_evaluation"
+            and not os.getenv("FIRESTORE_EMULATOR_HOST")
+            and os.getenv("FIRESTORE_AUTH_MODE") not in {"attached", "wif"}):
+        raise RuntimeError("Admin service requires attached identity or WIF")
     return get_firestore_client()
 
 
@@ -163,21 +182,32 @@ def session_identity(claims):
     return uid, auth_time
 
 
-def verify_admin(token: str, *, now: float) -> dict:
-    claims = verify_session_token(token)
-    if claims.get("admin") is not True:
+def check_live_admin(db, actor):
+    uid, authenticated_at = session_identity(actor)
+    cutoff = db.collection("sessionRevocations").document(uid).get(timeout=5)
+    through = (cutoff.to_dict() or {}).get("throughAuthTime", -1)
+    if authenticated_at <= through:
+        admin_sessions.invalidate(uid, through=through)
+        raise problem(401, "invalid_session")
+    try:
+        user = auth.get_user(uid)
+    except auth.UserNotFoundError:
+        raise problem(401, "invalid_session") from None
+    if user.disabled:
+        admin_sessions.invalidate(uid)
+        raise problem(401, "invalid_session")
+    if (user.custom_claims or {}).get("admin") is not True:
+        admin_sessions.invalidate(uid)
         raise problem(403, "admin_required")
-    firebase_claims = claims.get("firebase")
-    if not isinstance(firebase_claims, dict) or firebase_claims.get("sign_in_second_factor") not in ("phone", "totp"):
-        raise problem(403, "mfa_required")
-    auth_time = claims.get("auth_time")
-    if type(auth_time) is not int or not -30 <= now - auth_time <= 300:
-        raise problem(403, "recent_sign_in_required")
-    return claims
+    return user
 
 
-def rate_limit(db, uid: str, now: float):
+def rate_limit(db, uid: str, now: float, *, passkey=False, reads=False):
     key = hashlib.sha256(uid.encode()).hexdigest()
+    if passkey:
+        key = "passkey-" + key
+    if reads:
+        key = "read-" + key
     ref = db.collection("adminRateLimits").document(key)
     interval = int(now) // 60
 
@@ -185,7 +215,7 @@ def rate_limit(db, uid: str, now: float):
     def consume(transaction):
         previous = ref.get(transaction=transaction, timeout=5).to_dict() or {}
         count = previous.get("count", 0) if previous.get("interval") == interval else 0
-        if count >= 10:
+        if count >= (120 if reads else 10):
             raise HTTPException(429, detail={"code": "rate_limited"},
                                 headers={"Retry-After": str(60 - int(now) % 60)})
         transaction.set(ref, {"interval": interval, "count": count + 1})
@@ -193,18 +223,33 @@ def rate_limit(db, uid: str, now: float):
     consume(db.transaction(max_attempts=3))
 
 
+def session_context(actor):
+    return (*session_identity(actor), (actor.get("firebase") or {}).get("sign_in_provider"))
+
+
+def bound_session(request, actor, *, verified=None):
+    key = admin_sessions.digest(request.headers.get(SESSION_HEADER, ""))
+    state = admin_sessions.inspect(key, session_context(actor), verified=verified)
+    if state is None:
+        raise problem(401, "admin_session_required")
+    return key, state
+
+
+def elevation(db, actor, state):
+    verified, expiry = state
+    previous = db.collection("adminPasskeyAccounts").document(actor["uid"]).get(timeout=5).to_dict() or {}
+    return verified if int(verified) > previous.get("revokedThrough", -1) and time.time() < expiry else -1
+
+
 def authorize(request: Request):
-    token = bearer_token(request)
     try:
+        token = bearer_token(request)
         db = db_client()
-        now = time.time()
-        actor = verify_admin(token, now=now)
-        cutoff = db.collection("sessionRevocations").document(actor["uid"]).get(timeout=5)
-        if cutoff.exists and actor["auth_time"] <= cutoff.to_dict()["throughAuthTime"]:
-            raise problem(401, "invalid_session")
-        if (auth.get_user(actor["uid"]).custom_claims or {}).get("admin") is not True:
-            raise problem(403, "admin_required")
-        rate_limit(db, actor["uid"], now)
+        actor = verify_primary(db, token, time.time())
+        _, state = bound_session(request, actor)
+        if elevation(db, actor, state) < 0:
+            raise problem(403, "passkey_verification_required")
+        rate_limit(db, actor["uid"], time.time(), reads=request.method == "GET")
         return db, actor
     except HTTPException:
         raise
@@ -239,6 +284,8 @@ def revoke_own_session(request: Request):
         logger.error("Session verification unavailable (%s)", type(exc).__name__)
         raise problem(503, "revocation_unconfirmed") from None
 
+    if may_start:
+        admin_sessions.invalidate(uid, through=int(time.time()))
     try:
         complete_logout(
             db, uid, authenticated_at, may_start=may_start,
@@ -315,9 +362,157 @@ def audit_failure(db, actor, action, target, request_id, code):
         raise problem(503, "audit_unavailable") from None
 
 
-def valid_key(value: str):
+@app.get("/healthz")
+def health_check():
+    return {"status": "ok"}
+
+
+ChallengeId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+EnrollmentCode = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+
+class RegistrationOptions(Input):
+    enrollmentCode: EnrollmentCode | None = None
+
+
+class PasskeyResponse(Input):
+    challengeId: ChallengeId
+    credential: dict
+
+
+class RevokePasskey(Input):
+    credentialId: ChallengeId
+
+
+def verify_primary(db, token, now):
+    actor = verify_session_token(token)
+    _, authenticated_at = session_identity(actor)
+    if actor.get("admin") is not True:
+        raise problem(403, "admin_required")
+    if ((actor.get("firebase") or {}).get("sign_in_provider") == "custom"
+            or "admin_mfa" in actor or "admin_mfa_at" in actor or authenticated_at > now):
+        raise problem(401, "primary_session_required")
+    if actor.get("email_verified") is not True or not check_live_admin(db, actor).email_verified:
+        raise problem(403, "verified_email_required")
+    return actor
+
+
+@app.post("/v1/admin/session/bind")
+def bind_admin_session(request: Request):
+    try:
+        token = bearer_token(request)
+        db = db_client()
+        actor = verify_primary(db, token, time.time())
+        rate_limit(db, actor["uid"], time.time(), passkey=True)
+        handle = admin_sessions.bind(session_context(actor))
+        if handle is None:
+            raise problem(503, "authorization_unavailable")
+        return {"handle": handle}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Session binding unavailable (%s)", type(exc).__name__)
+        raise problem(503, "authorization_unavailable") from None
+
+
+def passkey_operation(request, action, apply, *, require_elevated=False):
+    request_id = uuid4().hex
+    actor = None
+    try:
+        config = passkey_configuration()
+        token = bearer_token(request)
+        db = db_client()
+        actor = verify_primary(db, token, time.time())
+        key, state = bound_session(request, actor)
+        elevated_at = elevation(db, actor, state)
+        if require_elevated and elevated_at < 0:
+            raise problem(403, "passkey_verification_required")
+        rate_limit(db, actor["uid"], time.time(), passkey=action != "passkey_status",
+                   reads=action == "passkey_status")
+
+        def event(name, outcome):
+            return audit(db, actor, name, "admin passkey", request_id, outcome, name)
+
+        store = Passkeys(db, actor, config, event, key)
+        return apply(store, elevated_at, db, token, state[1])
+    except PasskeyError as exc:
+        if actor is not None:
+            audit_failure(db, actor, action, "admin passkey", request_id, exc.code)
+        raise problem(exc.status, exc.code) from None
+    except HTTPException as exc:
+        if actor is not None and exc.status_code != 429:
+            audit_failure(db, actor, action, "admin passkey", request_id, exc.detail["code"])
+        else:
+            logger.info("Passkey request denied action=%s request=%s status=%s", action, request_id, exc.status_code)
+        raise
+    except Exception as exc:
+        logger.error("Passkey request unavailable action=%s request=%s type=%s", action, request_id, type(exc).__name__)
+        raise problem(503, "passkeys_unavailable") from None
+
+
+@app.post("/v1/passkeys/status")
+def passkey_status(request: Request):
+    return passkey_operation(request, "passkey_status", lambda store, at, db, token, expiry: {
+        "enrolled": store.enrolled(),
+        "expiresAt": int(expiry * 1000) if at >= 0 else None,
+    })
+
+
+@app.post("/v1/passkeys/registration/options")
+def registration_options(request: Request, body: RegistrationOptions):
+    return passkey_operation(request, "passkey_register", lambda store, at, *_:
+        store.start("register", grant=body.enrollmentCode, elevated_at=at))
+
+
+@app.post("/v1/passkeys/registration/verify")
+def registration_verify(request: Request, body: PasskeyResponse):
+    def finish(store, at, *_):
+        store.finish("register", body.challengeId, body.credential, elevated_at=at)
+        return {"registered": True}
+
+    return passkey_operation(request, "passkey_register", finish)
+
+
+@app.post("/v1/passkeys/authentication/options")
+def authentication_options(request: Request):
+    return passkey_operation(request, "passkey_authenticate", lambda store, *_: store.start("authenticate"))
+
+
+@app.post("/v1/passkeys/authentication/verify")
+def authentication_verify(request: Request, body: PasskeyResponse):
+    def finish(store, _at, db, token, _expiry):
+        issued = store.finish("authenticate", body.challengeId, body.credential)
+        actor = verify_primary(db, token, time.time())
+        state = db.collection("adminPasskeyAccounts").document(actor["uid"]).get(timeout=5).to_dict() or {}
+        if int(issued) <= state.get("revokedThrough", -1):
+            raise problem(401, "invalid_session")
+        if time.time() >= issued + 300:
+            raise problem(403, "passkey_verification_required")
+        _, (_, expiry) = bound_session(request, actor, verified=issued)
+        return {"expiresAt": int(expiry * 1000)}
+
+    return passkey_operation(request, "passkey_authenticate", finish)
+
+
+@app.post("/v1/passkeys/list")
+def list_passkeys(request: Request):
+    return passkey_operation(request, "passkey_list", lambda store, *_: store.list(), require_elevated=True)
+
+
+@app.post("/v1/passkeys/revoke")
+def revoke_passkey(request: Request, body: RevokePasskey):
+    def revoke(store, at, *_):
+        store.revoke(body.credentialId, at)
+        admin_sessions.invalidate(store.uid)
+        return {"revoked": True}
+
+    return passkey_operation(request, "passkey_revoke", revoke, require_elevated=True)
+
+
+def valid_key(value: str) -> str:
     if value in {".", ".."} or re.fullmatch(r"__.*__", value):
         raise problem(422, "invalid_target")
+    return value
 
 
 def audited_document_write(db, actor, action, ref, apply):
@@ -338,6 +533,58 @@ def audited_document_write(db, actor, action, ref, apply):
         logger.error("Admin transaction unconfirmed request=%s type=%s", request_id, type(exc).__name__)
         raise HTTPException(503, detail={"code": "operation_unconfirmed", "requestId": request_id}) from None
     return {"requestId": request_id}
+
+
+def read_projection(read, *args, **kwargs):
+    try:
+        return read(*args, **kwargs)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Admin read unavailable (%s)", type(exc).__name__)
+        raise problem(503, "unavailable") from None
+
+
+Cursor = Annotated[Key | None, Query()]
+PageSize = Annotated[int, Query(ge=1, le=100)]
+
+
+@app.get("/v1/admin/dashboard", response_model=admin_reads.Dashboard)
+def admin_dashboard(access: Access):
+    return read_projection(admin_reads.dashboard, access[0])
+
+
+@app.get("/v1/admin/overrides/{city}", response_model=admin_reads.OverrideView | None)
+def admin_override(city: Key, access: Access):
+    return read_projection(admin_reads.document, access[0], "overrides", valid_key(city), admin_reads.OverrideView, id_field="city")
+
+
+@app.get("/v1/admin/articles", response_model=admin_reads.Page[admin_reads.ArticleView])
+def admin_articles(access: Access, cursor: Cursor = None, limit: PageSize = 100):
+    return read_projection(admin_reads.page, access[0], "articles", admin_reads.ArticleView,
+                           valid_key(cursor) if cursor else None, limit)
+
+
+@app.get("/v1/admin/articles/{article_id}", response_model=admin_reads.ArticleView | None)
+def admin_article(article_id: Key, access: Access):
+    return read_projection(admin_reads.document, access[0], "articles", valid_key(article_id), admin_reads.ArticleView)
+
+
+@app.get("/v1/admin/users", response_model=admin_reads.Page[admin_reads.UserView])
+def admin_users(access: Access, cursor: Cursor = None, limit: PageSize = 100):
+    return read_projection(admin_reads.page, access[0], "userDirectory", admin_reads.UserView,
+                           valid_key(cursor) if cursor else None, limit)
+
+
+@app.get("/v1/admin/users/{uid}", response_model=admin_reads.UserView | None)
+def admin_user(uid: Key, access: Access):
+    return read_projection(admin_reads.document, access[0], "userDirectory", valid_key(uid), admin_reads.UserView)
+
+
+@app.get("/v1/admin/activity", response_model=admin_reads.Page[admin_reads.AuditEntry])
+def admin_activity(access: Access, cursor: Cursor = None, limit: PageSize = 100):
+    return read_projection(admin_reads.page, access[0], "adminActivityLog", admin_reads.AuditEntry,
+                           valid_key(cursor) if cursor else None, limit, order="createdAt", descending=True)
 
 
 @app.post("/v1/articles/{article_id}")

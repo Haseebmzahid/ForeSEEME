@@ -12,6 +12,8 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - build/**
+    # Archived evaluation snapshots contain source from earlier app versions.
+    - evaluation_60/output/evidence/**
 
 linter:
   # The lint rules applied to this project can be customized in the

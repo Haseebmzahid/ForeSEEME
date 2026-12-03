@@ -20,9 +20,35 @@ service cloud.firestore {
 
     // A role grant and an interactive, verified second factor are both required.
     function isAdmin() {
+      let authTime = request.auth == null ? 0 : request.auth.token.get('auth_time', 0);
+      let passkeyTime = request.auth == null ? 0 : request.auth.token.get('admin_mfa_at', 0);
       return hasActiveSession()
         && request.auth.token.get('admin', false) == true
-        && request.auth.token.get('firebase', {}).get('sign_in_second_factor', '') in ['phone', 'totp'];
+        && request.auth.token.get('admin_mfa', false) == true
+        && authTime is int && passkeyTime is int && passkeyTime > 0 && passkeyTime <= authTime
+        && timestamp.value(authTime * 1000) <= request.time
+        && timestamp.value(authTime * 1000) + duration.value(5, 'm') > request.time
+        && timestamp.value(passkeyTime * 1000) + duration.value(5, 'm') > request.time
+        && adminPasskeyAfterRevocation(request.auth.uid, passkeyTime);
+    }
+
+    function adminPasskeyAfterRevocation(uid, issued) {
+      let logout = /databases/$(database)/documents/sessionRevocations/$(uid);
+      let account = /databases/$(database)/documents/adminPasskeyAccounts/$(uid);
+      return (!exists(logout) || issued > get(logout).data.throughAuthTime)
+        && (!exists(account) || issued > get(account).data.get('revokedThrough', -1));
+    }
+
+    match /adminPasskeyCredentials/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /adminPasskeyChallenges/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /adminPasskeyAccounts/{document=**} {
+      allow read, write: if false;
     }
 
     // riskEstimates (ADR-001 / docs/RISK_SCHEMA.md) — Sprint 3 risk binding:

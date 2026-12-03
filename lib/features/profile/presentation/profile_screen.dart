@@ -1,12 +1,12 @@
-import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:fyp_foreseeme/core/theme/theme_provider.dart';
 import 'package:fyp_foreseeme/core/widgets/app_motion.dart';
+import 'package:fyp_foreseeme/features/admin/data/repositories/firebase_admin_repository.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/admin_providers.dart';
-import 'package:fyp_foreseeme/features/admin/presentation/widgets/admin_mfa_enrollment.dart';
+import 'package:fyp_foreseeme/features/admin/presentation/widgets/admin_passkey_dialog.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/alerts_providers.dart';
 import 'package:fyp_foreseeme/features/auth/presentation/auth_providers.dart';
 import 'package:fyp_foreseeme/features/health_profile/domain/services/profile_completeness_service.dart';
@@ -73,6 +73,8 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     final theme = ProfileHubTheme.of(context);
     final user = ref.watch(authStateProvider).value;
     final completeness = ref.watch(profileCompletenessProvider);
+    final authorization = ref.watch(adminAuthorizationProvider);
+    final admin = authorization.isLoading ? null : authorization.asData?.value;
     final hasProfile = ref.watch(profileExistsProvider).value ?? false;
 
     final percent = completeness.value?.percent;
@@ -126,25 +128,75 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 _inset(const _PrivacyCard()),
                 const SizedBox(height: 12),
                 _inset(_SupportRow(version: _appVersion)),
-                if (ref.watch(isAdminProvider).value ?? false) ...[
+                if (admin == AdminSessionStatus.elevated) ...[
                   const SizedBox(height: 12),
                   _inset(
                     _AdminSlab(onTap: () => context.push('/admin/dashboard')),
                   ),
                 ],
-                if (ref.watch(isAdminProvider).error case FirebaseException(
-                  code: 'mfa-required',
-                )) ...[
+                if (const {
+                  AdminSessionStatus.elevated,
+                  AdminSessionStatus.needsEnrollment,
+                  AdminSessionStatus.needsVerification,
+                  AdminSessionStatus.expired,
+                }.contains(admin)) ...[
                   const SizedBox(height: 12),
                   _inset(
                     ListTile(
-                      title: const Text('Set up administrator MFA'),
+                      title: const Text('Administrator passkeys'),
+                      subtitle: switch (admin) {
+                        AdminSessionStatus.needsEnrollment => const Text(
+                          'Set up a passkey to enable administrator access.',
+                        ),
+                        AdminSessionStatus.needsVerification => const Text(
+                          'Passkey enrolled. Verify it to open the Admin Panel.',
+                        ),
+                        AdminSessionStatus.expired => const Text(
+                          'Verify your passkey again to open the Admin Panel.',
+                        ),
+                        _ => null,
+                      },
                       leading: const Icon(Icons.security),
-                      onTap: () => showDialog<void>(
-                        context: context,
-                        barrierDismissible: false,
-                        builder: (_) => const AdminMfaEnrollment(),
-                      ),
+                      onTap: () async {
+                        await showAdminPasskeys(context);
+                        if (mounted) ref.invalidate(adminAuthorizationProvider);
+                      },
+                    ),
+                  ),
+                ],
+                if (admin == AdminSessionStatus.unavailable ||
+                    admin == AdminSessionStatus.serviceUnreachable ||
+                    admin == AdminSessionStatus.timedOut ||
+                    admin == AdminSessionStatus.roleVerificationFailed ||
+                    admin == AdminSessionStatus.revoked) ...[
+                  const SizedBox(height: 12),
+                  _inset(
+                    HubSlab(
+                      child: switch (admin) {
+                        AdminSessionStatus.revoked => const Text(
+                          'Your administrator session ended. Sign in again.',
+                          textAlign: TextAlign.center,
+                        ),
+                        _ => Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(switch (admin) {
+                              AdminSessionStatus.timedOut =>
+                                'The administrator authorization request timed out.',
+                              AdminSessionStatus.roleVerificationFailed =>
+                                'The service could not confirm your administrator role.',
+                              AdminSessionStatus.serviceUnreachable =>
+                                'The administrator service is unreachable. Retry when the service is online.',
+                              _ =>
+                                'Administrator authorization is temporarily unavailable.',
+                            }, textAlign: TextAlign.center),
+                            TextButton(
+                              onPressed: () => retryAdminAuthorization(ref),
+                              child: const Text('Retry'),
+                            ),
+                          ],
+                        ),
+                      },
                     ),
                   ),
                 ],
@@ -164,8 +216,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   /// The prototype's 18px gutter.
-  static Widget _inset(Widget child) =>
-      Padding(padding: const EdgeInsets.symmetric(horizontal: 18), child: child);
+  static Widget _inset(Widget child) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 18),
+    child: child,
+  );
 
   /// The glyph shown when the user has no photo: their initial, falling back to
   /// the email's, then to a neutral mark. Never a fabricated name.
@@ -411,9 +465,8 @@ class _ThemeRow extends ConsumerWidget {
 
     return HubThemeSwitch(
       isDarkSelected: isDark,
-      onDark: () => ref
-          .read(themeNotifierProvider.notifier)
-          .setThemeMode(ThemeMode.dark),
+      onDark: () =>
+          ref.read(themeNotifierProvider.notifier).setThemeMode(ThemeMode.dark),
       onLight: () => ref
           .read(themeNotifierProvider.notifier)
           .setThemeMode(ThemeMode.light),
@@ -480,11 +533,7 @@ class _HealthProfileCard extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       'Your medical history',
-                      style: hubSans(
-                        context,
-                        size: 13,
-                        color: theme.txt2,
-                      ),
+                      style: hubSans(context, size: 13, color: theme.txt2),
                     ),
                   ],
                 ),
@@ -520,10 +569,7 @@ class _HealthProfileCard extends StatelessWidget {
             curve: const Cubic(0.2, 0.8, 0.2, 1),
             alignment: Alignment.topCenter,
             child: expanded
-                ? _Breakdown(
-                    completeness: completeness,
-                    onOpen: onOpen,
-                  )
+                ? _Breakdown(completeness: completeness, onOpen: onOpen)
                 : const SizedBox(width: double.infinity),
           ),
         ],
@@ -927,8 +973,7 @@ class _SupportRow extends StatelessWidget {
 
 // ── Admin ────────────────────────────────────────────────────────────────────
 
-/// Operator-only. Shown when the signed-in user carries the admin claim;
-/// Firestore rules enforce it server-side regardless.
+/// Shown after the backend confirms the administrator's second factor.
 class _AdminSlab extends StatelessWidget {
   const _AdminSlab({required this.onTap});
 
@@ -969,12 +1014,7 @@ class _AdminSlab extends StatelessWidget {
                   'SYSTEM OPERATIONS · RESTRICTED',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: hubMono(
-                    context,
-                    size: 10,
-                    em: 0.1,
-                    color: theme.txt2,
-                  ),
+                  style: hubMono(context, size: 10, em: 0.1, color: theme.txt2),
                 ),
               ],
             ),

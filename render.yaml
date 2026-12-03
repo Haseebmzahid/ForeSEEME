@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: foreseeme-admin
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.admin_api:app --host 0.0.0.0 --port $PORT
+    autoDeployTrigger: "off"
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: FIREBASE_PROJECT_ID
+        value: foreseeme-83587
+      - key: GOOGLE_CLOUD_PROJECT
+        value: foreseeme-83587
+      - key: FIRESTORE_AUTH_MODE
+        value: wif
+      - key: ADMIN_PASSKEY_RP_ID
+        value: foreseeme-83587.web.app
+      - key: ADMIN_PASSKEY_ANDROID_CERT_SHA256
+        sync: false
+      - key: GCP_WORKLOAD_IDENTITY_PROVIDER
+        sync: false
+      - key: GCP_SERVICE_ACCOUNT_EMAIL
+        sync: false

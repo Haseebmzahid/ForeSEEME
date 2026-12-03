@@ -11,7 +11,6 @@ import 'package:fyp_foreseeme/features/admin/presentation/widgets/not_authorized
 import 'package:fyp_foreseeme/features/health_profile/domain/constants/cities_constants.dart';
 import 'package:fyp_foreseeme/features/risk/domain/models/risk_estimate_model.dart';
 import 'package:fyp_foreseeme/features/risk/domain/models/risk_override.dart';
-import 'package:fyp_foreseeme/features/risk/presentation/risk_override_provider.dart';
 import 'package:fyp_foreseeme/features/risk/presentation/widgets/risk_visuals.dart';
 
 /// Minimal, guarded internal surface for the manual risk-override safety valve
@@ -90,7 +89,7 @@ class _AdminOverrideScreenState extends ConsumerState<AdminOverrideScreen> {
           child: AdminReadError(
             message: 'Could not verify the administrator session.',
             error: error,
-            retry: () => ref.invalidate(isAdminProvider),
+            retry: () => retryAdminAuthorization(ref),
           ),
         ),
         data: (isAdmin) => isAdmin ? _form() : const NotAuthorizedView(),
@@ -101,7 +100,7 @@ class _AdminOverrideScreenState extends ConsumerState<AdminOverrideScreen> {
   Widget _form() {
     final controllerState = ref.watch(adminOverrideControllerProvider);
     final isBusy = controllerState.isLoading;
-    final activeAsync = ref.watch(activeOverrideForCityProvider(_city));
+    final activeAsync = ref.watch(adminOverrideForCityProvider(_city));
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(
@@ -133,8 +132,9 @@ class _AdminOverrideScreenState extends ConsumerState<AdminOverrideScreen> {
           error: (error, _) => AdminReadError(
             message: 'Could not load the current override.',
             error: error,
-            retry: () => ref.invalidate(activeOverrideForCityProvider(_city)),
+            retry: () => ref.invalidate(adminOverrideForCityProvider(_city)),
           ),
+          loading: () => const LinearProgressIndicator(),
           orElse: () => const SizedBox.shrink(),
         ),
         _label('City'),

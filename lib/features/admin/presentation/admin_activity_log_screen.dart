@@ -23,7 +23,7 @@ class AdminActivityLogScreen extends ConsumerWidget {
           child: AdminReadError(
             message: 'Could not verify the administrator session.',
             error: error,
-            retry: () => ref.invalidate(isAdminProvider),
+            retry: () => retryAdminAuthorization(ref),
           ),
         ),
         data: (isAdmin) =>

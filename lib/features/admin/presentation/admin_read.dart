@@ -2,9 +2,21 @@ import 'dart:async';
 import 'dart:developer' as developer;
 
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../data/repositories/admin_api_client.dart';
+
 const adminReadTimeout = Duration(seconds: 12);
+
+String? _adminErrorCode(Object error) => switch (error) {
+  FirebaseException(:final code) || AdminApiException(:final code) => code,
+  _ => null,
+};
+
+bool isAdminReadTimeout(Object error) =>
+    error is TimeoutException ||
+    const {'timeout', 'deadline-exceeded'}.contains(_adminErrorCode(error));
 
 Future<T> boundedAdminRead<T>(
   String operation,
@@ -14,12 +26,14 @@ Future<T> boundedAdminRead<T>(
   try {
     return await read().timeout(timeout);
   } catch (error) {
-    final code = error is FirebaseException
-        ? error.code
-        : error is TimeoutException
-        ? 'timeout'
-        : error.runtimeType.toString();
-    developer.log('$operation failed ($code)', name: 'foreseeme.admin');
+    if (kDebugMode) {
+      final code =
+          _adminErrorCode(error) ??
+          (isAdminReadTimeout(error)
+              ? 'timeout'
+              : error.runtimeType.toString());
+      developer.log('$operation failed ($code)', name: 'foreseeme.admin');
+    }
     rethrow;
   }
 }
@@ -38,17 +52,22 @@ class AdminReadError extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final code = error is FirebaseException
-        ? (error as FirebaseException).code
-        : null;
+    final code = _adminErrorCode(error);
     final reason = switch (code) {
-      'mfa-required' => 'Sign in with an enrolled second factor.',
+      'passkey-required' ||
+      'passkey-expired' => 'Verify your administrator passkey.',
+      'admin-session-revoked' =>
+        'This administrator session was revoked. Sign in again or contact the service operator.',
+      'admin-role-verification-failed' || 'admin_required' =>
+        'The service could not confirm your administrator role. Contact the service operator if this persists.',
+      'backend_unreachable' =>
+        'The administrator service is unreachable. Retry when the service is online.',
       'permission-denied' || 'unauthenticated' =>
         'Check your administrator session and sign in again if needed.',
       'unavailable' ||
       'network-request-failed' => 'Check your connection and try again.',
       'failed-precondition' => 'Check the Firestore configuration and indexes.',
-      _ when error is TimeoutException => 'The request timed out. Try again.',
+      _ when isAdminReadTimeout(error) => 'The request timed out. Try again.',
       _ => 'Try again. If the problem persists, contact the service operator.',
     };
     return Padding(

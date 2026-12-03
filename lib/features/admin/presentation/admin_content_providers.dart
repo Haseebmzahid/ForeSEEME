@@ -3,13 +3,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fyp_foreseeme/features/admin/data/repositories/admin_api_client.dart';
 import 'package:fyp_foreseeme/features/admin/presentation/activity_log_providers.dart';
 import 'admin_read.dart';
+import 'admin_providers.dart';
+import '../data/repositories/api_admin_reads.dart';
 import 'package:fyp_foreseeme/features/resources/domain/models/resource_article.dart';
 import 'package:fyp_foreseeme/features/resources/presentation/resources_providers.dart';
 
 final adminArticlesProvider = FutureProvider.autoDispose<List<ResourceArticle>>(
   (ref) {
-    final articles = ref.watch(resourceArticlesAsyncProvider.future);
-    return boundedAdminRead('articles', () => articles);
+    ref.watch(isAdminProvider);
+    final repository = ref.watch(adminReadsProvider);
+    return boundedAdminRead('articles', repository.articles);
   },
   retry: (_, _) => null,
 );
@@ -30,6 +33,7 @@ class AdminArticleFormController extends AsyncNotifier<void> {
           .read(adminApiClientProvider)
           .post(['articles', article.id], {...payload, 'create': isNew});
       ref.invalidate(resourceArticlesAsyncProvider);
+      ref.invalidate(adminArticlesProvider);
       ref.invalidate(recentActivityLogProvider);
     });
   }
