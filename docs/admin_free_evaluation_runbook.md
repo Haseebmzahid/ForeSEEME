@@ -19,16 +19,30 @@ claim, Android's passkey ceremony and the backend session checks still apply.
 The same Android signing certificate and passkey domain are used, so the
 existing enrolled passkey can be verified without enrollment again.
 
-Before a later demo, connect the phone and run the same command without
-`-Build` to restore USB forwarding and start the API. Keep the API window
-open, the PC awake and connected to the internet, and the phone connected.
-After Uvicorn reports that it is running on port 8766, run the following check
-in a second terminal, then verify the existing passkey
-and open the Admin Panel on the phone before the session starts.
+Before a later demo, connect the phone and start the API from the repository
+root. Use the same Python environment that passed Firebase preflight.
 
 ```powershell
-.\scripts\start_admin_usb_evaluation.ps1 -Check
+$python = Join-Path $env:USERPROFILE '.venvs\foreseeme-py312\Scripts\python.exe'
+.\scripts\start_admin_usb_evaluation.ps1 -Python $python
 ```
+
+Keep the API window open, the PC awake and online, and the phone connected by
+USB. Wait for `Uvicorn running on https://127.0.0.1:8766`. Installation alone
+does not start an administrator session. In a second terminal at the repository
+root, check the live API, ADB forwarding, and the installed APK.
+
+```powershell
+$python = Join-Path $env:USERPROFILE '.venvs\foreseeme-py312\Scripts\python.exe'
+.\scripts\start_admin_usb_evaluation.ps1 -Check -Python $python
+```
+
+In ForeSeeMe, open **Profile → Administrator passkeys → Verify passkey** and
+complete the Android prompt. Open **Admin Panel** and confirm the dashboard
+loads. A successful `-Check` validates the transport and anonymous rejection.
+The phone's passkey prompt completes administrator verification. If the API
+stops or the USB route drops, restore the connection, run the launcher and
+`-Check` again, then verify the existing passkey when prompted.
 
 Use `-BuildOnly` to prepare the APK before the phone is connected, then
 `-Install` when running with the phone to install that prepared APK. Before first setup in a new checkout, prepare the local Digital Asset Links

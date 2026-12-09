@@ -110,6 +110,7 @@ class NotificationToken(Input):
 
 class NotificationRegistration(NotificationToken):
     previousToken: FcmToken | None = None
+    riskSync: bool = False
 
 
 def problem(status: int, code: str):
@@ -304,6 +305,7 @@ def revoke_own_session(request: Request):
 
 def change_registration(
     request: Request, token_value: str, *, register: bool, previous_token: str | None = None,
+    risk_sync: bool = False,
 ):
     token = bearer_token(request)
     try:
@@ -313,7 +315,7 @@ def change_registration(
             raise problem(403, "email_verification_required")
         store = RegistrationStore(db_client())
         if register:
-            store.register(uid, auth_time, token_value, previous_token)
+            store.register(uid, auth_time, token_value, previous_token, risk_sync=risk_sync)
         else:
             store.unregister(uid, auth_time, token_value)
     except HTTPException:
@@ -329,7 +331,9 @@ def change_registration(
 
 @app.post("/v1/notifications/register", status_code=204)
 def register_notification(request: Request, body: NotificationRegistration):
-    change_registration(request, body.token, register=True, previous_token=body.previousToken)
+    change_registration(
+        request, body.token, register=True, previous_token=body.previousToken, risk_sync=body.riskSync,
+    )
 
 
 @app.post("/v1/notifications/unregister", status_code=204)

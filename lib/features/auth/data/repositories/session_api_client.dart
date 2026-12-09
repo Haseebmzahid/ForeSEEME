@@ -32,10 +32,15 @@ class SessionApiClient {
     String bearer,
     String token, {
     String? previousToken,
+    bool riskSync = false,
   }) => _post(
     bearer,
     ['notifications', 'register'],
-    {'token': token, 'previousToken': ?previousToken},
+    <String, Object>{
+      'token': token,
+      'previousToken': ?previousToken,
+      if (riskSync) 'riskSync': true,
+    },
   );
 
   Future<void> unregisterNotification(String bearer, String token) =>
@@ -44,7 +49,7 @@ class SessionApiClient {
   Future<void> _post(
     String bearer,
     List<String> path, [
-    Map<String, String>? body,
+    Map<String, Object>? body,
   ]) async {
     final status = await _send(
       bearer,
@@ -58,7 +63,7 @@ class SessionApiClient {
   Future<int> _send(
     String bearer,
     List<String> path, {
-    Map<String, String>? body,
+    Map<String, Object>? body,
     required Duration timeout,
   }) async {
     final base = httpsApiUrl(_configuredUrl);

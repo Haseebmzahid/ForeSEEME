@@ -171,9 +171,12 @@ def main() -> int:
         _fail("payload targeted the wrong token")
     if call["title"] != PUSH_TITLE or call["body"] != PUSH_BODY:
         _fail("push display content is not the expected neutral copy")
-    if set(call["data"]) != {"recipientUid", "alertId"}:
-        _fail("push data must contain only the recipient and opaque inbox reference")
-    _ok("FCM payload contains only neutral display text and the inbox reference")
+    data = call["data"]
+    if set(data) != {"recipientUid", "alertId", "notificationType"}:
+        _fail("risk push data must contain only the recipient, opaque inbox reference and type")
+    if data["recipientUid"] != UID or data["notificationType"] != "risk_alert":
+        _fail("risk push data contains an unexpected recipient or notification type")
+    _ok("FCM payload contains neutral display text, the opaque inbox reference and the risk type")
 
     # --- Firestore writes -------------------------------------------------------
     log_id = da.dispatch_key(UID, f"{CITY}_2026-07-24", "respiratory")

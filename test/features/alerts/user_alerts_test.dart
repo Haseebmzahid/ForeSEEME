@@ -68,6 +68,12 @@ UserAlertModel _model({
 /// In-memory inbox repo that records mark-read and re-emits the updated list.
 class RecordingUserAlertsRepository implements UserAlertsRepository {
   @override
+  Future<List<UserAlertModel>> fetchRecentAlerts(String uid) async => [];
+
+  @override
+  Future<UserAlertModel?> getAlert(String uid, String alertId) async => null;
+
+  @override
   Future<UserAlertModel?> getAlertForPush(String uid, String pushId) async =>
       null;
 
@@ -78,7 +84,10 @@ class RecordingUserAlertsRepository implements UserAlertsRepository {
   final List<String> markedRead = [];
 
   @override
-  Stream<List<UserAlertModel>> watchAlerts(String uid) async* {
+  Stream<List<UserAlertModel>> watchAlerts(
+    String uid, {
+    bool serverOnly = false,
+  }) async* {
     yield _alerts;
     yield* _controller.stream;
   }
@@ -240,6 +249,20 @@ void main() {
       final alerts = await repo.watchAlerts('u1').first;
 
       expect(alerts.map((a) => a.title), ['Newer', 'Older']);
+    });
+
+    test('server reads safely skip malformed and missing documents', () async {
+      final firestore = FakeFirebaseFirestore();
+      final items = firestore.collection('userAlerts').doc('u1').collection('items');
+      final body = _alertBody(title: 'Valid', createdAt: DateTime.utc(2026, 6, 30));
+      await items.doc('valid').set(body);
+      await items.doc('invalid').set({...body, 'title': 42});
+      final repo = FirestoreUserAlertsRepository(firestore: firestore);
+
+      expect((await repo.fetchRecentAlerts('u1')).single.id, 'valid');
+      expect((await repo.getAlert('u1', 'valid'))?.id, 'valid');
+      expect(await repo.getAlert('u1', 'invalid'), isNull);
+      expect(await repo.getAlert('u1', 'missing'), isNull);
     });
 
     test('watchAlerts only returns the caller\'s own alerts', () async {

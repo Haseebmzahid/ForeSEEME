@@ -53,7 +53,11 @@ class MemoryFirestore:
         return Ref(self, (name,))
 
     def transaction(self, **_):
-        return SimpleNamespace(set=lambda ref, data: self.documents.__setitem__(ref.path, data))
+        def set_document(ref, data, *, merge=False):
+            existing = self.documents.get(ref.path, {}) if merge else {}
+            self.documents[ref.path] = {**existing, **data}
+
+        return SimpleNamespace(set=set_document)
 
 
 @pytest.fixture
@@ -167,6 +171,24 @@ def test_unregistration_before_delayed_register_blocks_it(db):
         store.register("alice", 10, "example-one")
 
 
+def test_existing_registration_can_opt_into_risk_sync(request_registration, db):
+    post, _ = request_registration
+    payload = {"token": "example-one"}
+    store = RegistrationStore(db)
+    assert post("register", payload).status_code == 204
+    original, = store.for_user("alice")
+    assert not original.risk_sync
+    assert post("register", {**payload, "riskSync": True}).status_code == 204
+    upgraded, = store.for_user("alice")
+    assert upgraded.risk_sync
+    assert upgraded.generation == original.generation
+    assert store.is_current(original)
+    assert post("register", payload).status_code == 204
+    restored, = store.for_user("alice")
+    assert not restored.risk_sync
+    assert restored.generation == original.generation
+
+
 def test_rotation_only_retires_the_previous_token_for_that_session(db):
     store = RegistrationStore(db)
     store.register("alice", 10, "example-one")
@@ -206,6 +228,19 @@ def test_directory_has_no_legacy_fallback_and_filters_revoked_sessions(db):
     assert len(directory.users_in_city("Example")[0].registrations) == 1
     db.documents[("sessionRevocations", "alice")] = {"throughAuthTime": 10}
     assert not directory.users_in_city("Example")[0].registrations
+
+
+def test_risk_directory_can_defer_registration_lookup(db, monkeypatch):
+    db.documents[("users", "alice")] = {}
+    db.documents[("users", "alice", "profile", "alice")] = {"city": "Lahore"}
+    directory = FirestoreUserDirectory(db, defer_registrations=True)
+
+    def unexpected_lookup(uid):
+        pytest.fail(f"Read registrations before publication for {uid}")
+
+    monkeypatch.setattr(directory._registrations, "for_user", unexpected_lookup)
+    user, = directory.users_in_city("Lahore")
+    assert user.registrations is None
 
 
 def test_directory_reads_updated_city_and_passes_custom_labels_separately(db):

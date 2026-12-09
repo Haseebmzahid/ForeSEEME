@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:fyp_foreseeme/core/routes/app_router.dart';
+import 'package:fyp_foreseeme/core/theme/theme_provider.dart';
 import 'package:fyp_foreseeme/core/services/local_notification_service.dart';
 import 'package:fyp_foreseeme/features/alerts/data/repositories/firestore_notification_preferences_repository.dart';
 import 'package:fyp_foreseeme/features/alerts/data/repositories/firestore_user_alerts_repository.dart';
@@ -19,6 +22,7 @@ import 'package:fyp_foreseeme/features/alerts/domain/services/push_messaging_ser
 import 'package:fyp_foreseeme/features/alerts/presentation/alerts_controller.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/notification_preferences_controller.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/services/fcm_message_handler.dart';
+import 'package:fyp_foreseeme/features/alerts/presentation/services/local_risk_alert_synchronizer.dart';
 import 'package:fyp_foreseeme/features/auth/presentation/auth_providers.dart';
 
 /// Push-messaging SDK service. Overridable with a fake in tests.
@@ -31,6 +35,49 @@ final notificationAuthUserProvider = Provider<User? Function()>(
   (ref) =>
       () => FirebaseAuth.instance.currentUser,
 );
+
+final requestLocalAlertPermissionProvider =
+    Provider<Future<NotificationPermissionStatus> Function()>((ref) {
+      if (LocalNotificationAlertPresenter.supportsLocalRiskAlerts) {
+        return LocalNotificationAlertPresenter.requestPermission;
+      }
+      return ref.watch(pushMessagingServiceProvider).requestPermission;
+    });
+
+final _currentAlertUidProvider = Provider<String? Function()>(
+  (ref) => () {
+    final user = ref.read(authStateProvider).asData?.value;
+    return user?.emailVerified == true &&
+            ref.read(notificationAuthUserProvider)()?.uid == user?.uid
+        ? user?.uid
+        : null;
+  },
+);
+
+final localRiskAlertSynchronizerProvider =
+    Provider<LocalRiskAlertSynchronizer?>((ref) {
+      if (!LocalNotificationAlertPresenter.supportsLocalRiskAlerts) return null;
+      final currentUid = ref.watch(_currentAlertUidProvider);
+      final sync = LocalRiskAlertSynchronizer(
+        repository: ref.watch(userAlertsRepositoryProvider),
+        presenter: ref.watch(alertPresenterProvider),
+        preferences: ref.watch(sharedPreferencesProvider),
+        currentUid: currentUid,
+        canPost: LocalNotificationAlertPresenter.canPostRiskAlerts,
+        cancel: LocalNotificationService.cancelNotification,
+      );
+      ref.listen(authStateProvider, (_, next) {
+        if (!next.isLoading) sync.setSession(currentUid());
+      }, fireImmediately: true);
+      ref.listen(alertsControllerProvider, (previous, next) {
+        if (next.asData?.value?.isGranted == true &&
+            previous?.asData?.value?.isGranted != true) {
+          unawaited(sync.refresh());
+        }
+      });
+      ref.onDispose(sync.dispose);
+      return sync;
+    });
 
 /// Coordinates the permission request + token capture/refresh.
 final alertsControllerProvider =
@@ -46,6 +93,8 @@ final alertsControllerProvider =
 final alertPresenterProvider = Provider<AlertPresenter>((ref) {
   return LocalNotificationAlertPresenter(
     plugin: LocalNotificationService.plugin,
+    isCurrentRecipient: (uid) =>
+        uid != null && uid == ref.read(_currentAlertUidProvider)(),
   );
 });
 
@@ -63,13 +112,12 @@ final fcmMessageHandlerProvider = Provider<FcmMessageHandler>((ref) {
     presenter: ref.watch(alertPresenterProvider),
     navigate: (route) => ref.read(appRouterProvider).go(route),
     analytics: ref.watch(alertAnalyticsProvider),
-    currentUid: () {
-      final user = ref.read(authStateProvider).asData?.value;
-      return user?.emailVerified == true &&
-              ref.read(notificationAuthUserProvider)()?.uid == user?.uid
-          ? user?.uid
-          : null;
-    },
+    currentUid: ref.watch(_currentAlertUidProvider),
+    syncForegroundRisk: (message) async =>
+        await ref
+            .read(localRiskAlertSynchronizerProvider)
+            ?.handlePush(message) ??
+        true,
     restoredUid: () async {
       final user = await ref.read(authStateProvider.future);
       return user?.emailVerified == true ? user?.uid : null;
@@ -78,6 +126,12 @@ final fcmMessageHandlerProvider = Provider<FcmMessageHandler>((ref) {
       final alert = await ref
           .read(userAlertsRepositoryProvider)
           .getAlertForPush(uid, pushId);
+      return alert == null ? null : (id: alert.id, route: alert.deepLink);
+    },
+    resolveLocalInboxRoute: (uid, id) async {
+      final alert = await ref
+          .read(userAlertsRepositoryProvider)
+          .getAlert(uid, id);
       return alert == null ? null : (id: alert.id, route: alert.deepLink);
     },
     markRead: (uid, id) =>

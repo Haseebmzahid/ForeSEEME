@@ -22,7 +22,7 @@ class FakeLedger:
     def has_dispatch(self, log_id):
         return log_id in self._dispatched
 
-    def recently_sent(self, uid, category, since):
+    def recently_published(self, uid, category, since):
         return any(
             u == uid and c == category and t >= since
             for (u, c, t) in self._sent

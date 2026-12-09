@@ -80,8 +80,8 @@ def test_vulnerability_must_match_disease_category() -> None:
     assert target is None
 
 
-def test_missing_token_is_skipped() -> None:
-    assert targeting.evaluate(user(["Asthma"], token=None), city("High"), city("Medium")) is None
+def test_missing_token_still_targets() -> None:
+    assert targeting.evaluate(user(["Asthma"], token=None), city("High"), city("Medium")) is not None
 
 
 def test_insufficient_history_is_skipped() -> None:

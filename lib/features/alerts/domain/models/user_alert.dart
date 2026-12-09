@@ -86,6 +86,9 @@ class UserAlertModel {
   /// When the user marked it read; `null` while unread.
   final DateTime? readAt;
 
+  bool get isRiskAlert =>
+      category == 'respiratory' || category == 'cardiovascular';
+
   const UserAlertModel({
     required this.id,
     required this.title,

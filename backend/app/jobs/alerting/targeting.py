@@ -4,7 +4,7 @@ Pure, deterministic, no I/O. Implements the frozen contract
 (`docs/alert_dispatch_design.md` §2 + §5): a user is alerted iff the city risk
 **transitioned up into a severity band they enabled**, the disease's risk-driver
 category intersects one of the user's chronic-condition categories, that category
-is **consented**, and a delivery token exists.
+is **consented**.
 
 The condition→category, disease→category, and disease→driver maps below mirror
 the contract §5 exactly — do not redesign them here.
@@ -79,7 +79,7 @@ class TargetUser:
     uid: str
     city: str
     conditions: tuple[str, ...]
-    registrations: tuple[Registration, ...]
+    registrations: tuple[Registration, ...] | None  # None defers lookup until publication.
     preferences: dict  # the user's notificationPreferences map
     custom_conditions: tuple[str, ...] = ()  # Unmapped user-entered labels.
 
@@ -138,16 +138,13 @@ def evaluate(
     latest: CityRisk | None,
     previous: CityRisk | None,
 ) -> Target | None:
-    """Returns a [Target] iff all four contract conditions hold, else None."""
+    """Returns a [Target] iff the targeting conditions hold, else None."""
     if latest is None or previous is None:
         return None
     # 1. transition UP into an enabled severity band
     if not risk_rose(previous, latest):
         return None
     if not severity_enabled(latest.risk_level, user.preferences):
-        return None
-    # 4. deliverable
-    if not user.registrations:
         return None
     # 2 + 3. vulnerability ∩ disease category, then consent for that category
     matched = user_categories(user.conditions) & disease_categories(latest.disease)

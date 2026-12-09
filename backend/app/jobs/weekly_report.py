@@ -228,7 +228,9 @@ def _dispatch_one(
     recommendation = recommendation_lookup.lookup(category, driver)
     alert_body = compose_weekly(risk, recommendation, now)
     push_ref = uuid4().hex
-    result, counts = send_registered(user, push_ref, sender, repository)
+    result, counts = send_registered(
+        user, push_ref, sender, repository, notification_type=CATEGORY,
+    )
     repository.write_dispatch_log(
         log_id, {**_log_body(user.uid, risk, recommendation.id, result.status,
                              now, iso_year, iso_week), "deliveryCounts": counts}

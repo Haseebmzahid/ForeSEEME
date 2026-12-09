@@ -28,7 +28,7 @@ class MemoryDeliveries:
             )
             self.logs[event_id] = {
                 **log,
-                "deliveryStates": {"queued": len(rows)},
+                "deliveryStates": {"queued": len(rows)} if rows else {},
                 "deliveryCounts": {},
             }
             self.alerts[(log["uid"], event_id)] = inbox
@@ -41,12 +41,22 @@ class MemoryDeliveries:
             )
             return True
 
+    def recently_published(self, uid, category, since):
+        with self.delivery_lock:
+            return any(
+                owner == uid and item["category"] == category and item["createdAt"] >= since
+                for (owner, _), item in self.alerts.items()
+            )
+
     def skip_dispatch(self, event_id, body):
         with self.delivery_lock:
             if event_id in self.logs:
                 return False
             self.logs[event_id] = body
             return True
+
+    def recover_fanout(self, now, limit):
+        return 0, 0
 
     def dispatch_statuses(self, ids):
         with self.delivery_lock:

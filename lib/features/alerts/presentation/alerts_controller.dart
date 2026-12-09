@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../auth/presentation/auth_providers.dart';
@@ -80,7 +81,7 @@ class AlertsController extends AsyncNotifier<NotificationPermissionStatus?> {
     if (requestPermission) state = const AsyncLoading();
     try {
       final status = requestPermission
-          ? await messaging.requestPermission()
+          ? await ref.read(requestLocalAlertPermissionProvider)()
           : await messaging.permissionStatus();
       if (!_isCurrent(generation)) return status;
       if (status.isGranted) {
@@ -88,7 +89,12 @@ class AlertsController extends AsyncNotifier<NotificationPermissionStatus?> {
           (_) => unawaited(_syncInBackground(generation)),
           onError: (Object _) {},
         );
-        await _enqueue(generation);
+        final registration = _syncInBackground(generation);
+        if (requestPermission) {
+          unawaited(registration);
+        } else {
+          await registration;
+        }
       } else {
         unawaited(_refresh?.cancel());
         _refresh = null;
@@ -106,7 +112,7 @@ class AlertsController extends AsyncNotifier<NotificationPermissionStatus?> {
     try {
       await _enqueue(generation);
     } catch (_) {
-      // FCM and HTTP exceptions are deliberately kept out of logs.
+      debugPrint('FCM registration sync failed.');
     }
   }
 
@@ -142,6 +148,10 @@ class AlertsController extends AsyncNotifier<NotificationPermissionStatus?> {
         bearer,
         token,
         previousToken: _registeredToken == token ? null : _registeredToken,
+        riskSync:
+            !kIsWeb &&
+            (defaultTargetPlatform == TargetPlatform.android ||
+                defaultTargetPlatform == TargetPlatform.iOS),
       );
       if (_isCurrent(generation)) {
         _registeredToken = token;

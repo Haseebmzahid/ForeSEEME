@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from delivery_fakes import MemoryDeliveries
 from app.notification_registrations import Registration
 from app.jobs import dispatch_alerts as job
@@ -93,16 +95,6 @@ class FakeRepository(MemoryDeliveries):
     def has_dispatch(self, log_id):
         return log_id in self.logs
 
-    def recently_sent(self, uid, category, since):
-        with self.delivery_lock:
-            return any(
-                b["uid"] == uid
-                and b["category"] == category
-                and b["status"] == "sent"
-                and b["createdAt"] >= since
-                for b in self.logs.values()
-            )
-
     def is_current_registration(self, registration):
         return registration.uid not in self.pruned
 
@@ -171,7 +163,7 @@ def test_transition_fans_out_with_neutral_copy_and_one_private_inbox():
 
     user = replace(_user("u1", ["Asthma"]), registrations=(
         Registration("u1", "device-one", 1, "g1"),
-        Registration("u1", "device-two", 1, "g2"),
+        Registration("u1", "device-two", 1, "g2", risk_sync=True),
     ))
     history = FakeHistory({"Lahore": (_city("High"), _city("Medium"))})
     outcomes, sender, repo = _run(history, FakeDirectory({"Lahore": [user]}))
@@ -182,7 +174,13 @@ def test_transition_fans_out_with_neutral_copy_and_one_private_inbox():
     for send in sender.sends:
         assert send["title"] == PUSH_TITLE
         assert send["body"] == PUSH_BODY
-        assert send["data"] == {"recipientUid": user.uid, "alertId": alert["pushId"]}
+        expected = {
+            "recipientUid": user.uid, "alertId": alert["pushId"],
+            "notificationType": "risk_alert",
+        }
+        if send["token"] == "device-two":
+            expected["riskSync"] = "1"
+        assert send["data"] == expected
     assert "Lahore" in alert["title"]
     assert "High Smog" in alert["body"]
 
@@ -265,13 +263,16 @@ def test_rerun_same_estimate_sends_nothing_new() -> None:
     assert len(repo.alerts) == 1  # one inbox doc total
 
 
-def test_second_event_within_24h_is_throttled() -> None:
-    directory = FakeDirectory({"Lahore": [_user("u1", ["Asthma"])]})
-    sender = FakeSender()
+@pytest.mark.parametrize("token,status", [
+    ("tok-1", "sent"), (None, "skipped_no_token"), ("tok-1", "failed"),
+])
+def test_second_event_within_24h_is_throttled(token, status) -> None:
+    directory = FakeDirectory({"Lahore": [_user("u1", ["Asthma"], token=token)]})
+    sender = FakeSender(SendResult("failed" if status == "failed" else "sent"))
     repo = FakeRepository()
 
     # First qualifying event.
-    job.run(
+    first = job.run(
         history=FakeHistory({"Lahore": (_city("High"), _city("Medium"))}),
         directory=directory,
         sender=sender,
@@ -279,6 +280,10 @@ def test_second_event_within_24h_is_throttled() -> None:
         cities=CITIES,
         now=NOW,
     )
+
+    assert first[0].status == status
+    assert repo.alerts[("u1", first[0].log_id)]["riskEstimateId"] == _city("High").doc_id
+    assert repo.logs[first[0].log_id]["status"] == status
 
     # A second, DIFFERENT estimate ~1h later (new key, but within 24h).
     later = CityRisk(
@@ -299,7 +304,8 @@ def test_second_event_within_24h_is_throttled() -> None:
     )
 
     assert outcomes[0].status == "skipped_throttled"
-    assert len(sender.sends) == 1  # second event suppressed (no spam)
+    assert len(sender.sends) == int(token is not None)
+    assert len(repo.alerts) == 1
     assert repo.logs["u1__Lahore_2026-07-01__respiratory"]["status"] == "skipped_throttled"
 
 

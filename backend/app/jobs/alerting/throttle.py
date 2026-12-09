@@ -7,9 +7,8 @@ it is deterministic and testable without Firestore. Two guards, in order
 1. **Idempotency** — if a log already exists for this dispatch key (derived from
    the *specific* risk estimate), the job already attempted it → skip. This makes
    a re-run for the same estimate send nothing new.
-2. **Throttle** — otherwise, if a ``sent`` alert exists for this ``(uid,
-   category)`` within the rolling 24h window → skip. At most one delivered alert
-   per user per category per day.
+2. **Throttle** — otherwise, if a published inbox alert exists for this
+   ``(uid, category)`` within the rolling 24h window → skip.
 """
 
 from __future__ import annotations
@@ -32,7 +31,7 @@ class DispatchLedger(Protocol):
 
     def has_dispatch(self, log_id: str) -> bool: ...
 
-    def recently_sent(self, uid: str, category: str, since: datetime) -> bool: ...
+    def recently_published(self, uid: str, category: str, since: datetime) -> bool: ...
 
 
 def evaluate(
@@ -47,6 +46,6 @@ def evaluate(
     """Idempotency first, then the 24h throttle; else allow the send."""
     if ledger.has_dispatch(log_id):
         return ThrottleDecision.SKIP_IDEMPOTENT
-    if ledger.recently_sent(uid, category, now - window):
+    if ledger.recently_published(uid, category, now - window):
         return ThrottleDecision.SKIP_THROTTLED
     return ThrottleDecision.ALLOW

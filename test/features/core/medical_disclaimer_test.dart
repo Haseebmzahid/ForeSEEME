@@ -20,11 +20,20 @@ UserModel _signedInUser() =>
 /// empty state without Firebase.
 class _EmptyAlertsRepository implements UserAlertsRepository {
   @override
+  Future<List<UserAlertModel>> fetchRecentAlerts(String uid) async => [];
+
+  @override
+  Future<UserAlertModel?> getAlert(String uid, String alertId) async => null;
+
+  @override
   Future<UserAlertModel?> getAlertForPush(String uid, String pushId) async =>
       null;
 
   @override
-  Stream<List<UserAlertModel>> watchAlerts(String uid) =>
+  Stream<List<UserAlertModel>> watchAlerts(
+    String uid, {
+    bool serverOnly = false,
+  }) =>
       Stream.value(const []);
 
   @override

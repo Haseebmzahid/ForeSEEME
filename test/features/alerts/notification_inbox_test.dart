@@ -37,7 +37,10 @@ class OwnedAlerts implements UserAlertsRepository {
   }
 
   @override
-  Stream<List<UserAlertModel>> watchAlerts(String uid) => Stream.multi((sink) {
+  Stream<List<UserAlertModel>> watchAlerts(
+    String uid, {
+    bool serverOnly = false,
+  }) => Stream.multi((sink) {
     watched.add(uid);
     sink.add(values[uid] ?? []);
     final sub = _updates.stream
@@ -48,6 +51,12 @@ class OwnedAlerts implements UserAlertsRepository {
       await sub.cancel();
     };
   });
+
+  @override
+  Future<List<UserAlertModel>> fetchRecentAlerts(String uid) async => [];
+
+  @override
+  Future<UserAlertModel?> getAlert(String uid, String alertId) async => null;
 
   @override
   Future<UserAlertModel?> getAlertForPush(String uid, String pushId) async =>

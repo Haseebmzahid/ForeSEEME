@@ -33,3 +33,26 @@ function Assert-AdminEvaluationProject {
         throw 'google-services.json must match the evaluation Firebase project and Android package.'
     }
 }
+
+function Assert-AdminEvaluationClock {
+    # Firebase can return 404 with a valid Date header.
+    try {
+        $response = Invoke-WebRequest -Uri 'https://firebase.googleapis.com/' -TimeoutSec 10 -UseBasicParsing -Headers @{'Cache-Control' = 'no-cache'}
+    } catch {
+        $response = $_.Exception.Response
+        if (-not $response) { throw }
+    }
+
+    $remote = $response.Headers.Date
+    if ($remote -isnot [DateTimeOffset]) {
+        $remote = $null
+        $dateHeader = $response.Headers['Date'] -join ','
+        if ($dateHeader) {
+            $remote = [DateTimeOffset]::Parse($dateHeader, [Globalization.CultureInfo]::InvariantCulture)
+        }
+    }
+    if (-not $remote) { throw 'Firebase did not provide a clock reference.' }
+    if ([Math]::Abs(([DateTimeOffset]::UtcNow - $remote).TotalSeconds) -gt 30) {
+        throw 'Synchronize the Windows clock before starting the USB evaluation.'
+    }
+}

@@ -88,6 +88,11 @@ class _ForeSeeMeAppState extends ConsumerState<ForeSeeMeApp>
       ref.read(fcmMessageHandlerProvider).start();
       unawaited(_openLocalPush());
       _syncPushRegistration();
+      ref
+          .read(localRiskAlertSynchronizerProvider)
+          ?.setActive(
+            WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+          );
       // Same pattern for medication-notification taps (Sprint UX-M2.5,
       // Phase 6) — a separate handler, its own deep-link vocabulary.
       ref.read(medicationNotificationTapHandlerProvider).start();
@@ -157,6 +162,9 @@ class _ForeSeeMeAppState extends ConsumerState<ForeSeeMeApp>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _syncPushRegistration();
+    ref
+        .read(localRiskAlertSynchronizerProvider)
+        ?.setActive(state == AppLifecycleState.resumed);
   }
 
   @override

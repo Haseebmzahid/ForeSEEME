@@ -15,7 +15,14 @@ abstract class UserAlertsRepository {
   ///
   /// Backs the inbox list so a freshly delivered alert appears without a manual
   /// refresh, and a mark-read reflects immediately.
-  Stream<List<UserAlertModel>> watchAlerts(String uid);
+  Stream<List<UserAlertModel>> watchAlerts(
+    String uid, {
+    bool serverOnly = false,
+  });
+
+  Future<List<UserAlertModel>> fetchRecentAlerts(String uid);
+
+  Future<UserAlertModel?> getAlert(String uid, String alertId);
 
   /// Marks a single alert read (sets `read = true`, `readAt = now`).
   ///

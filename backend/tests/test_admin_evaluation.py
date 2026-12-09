@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -20,6 +21,7 @@ from webauthn.helpers import bytes_to_base64url
 
 from app import admin_api, admin_passkeys
 from app.jobs import firestore_runtime
+from scripts import prepare_admin_usb_tls
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -211,3 +213,75 @@ def test_powershell_url_and_loopback_configuration():
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("executable", ["powershell", "pwsh"])
+def test_usb_clock_preflight_reads_error_response_date_and_rejects_bad_clock(executable):
+    shell = shutil.which(executable)
+    if not shell:
+        pytest.skip(f"{executable} is unavailable")
+    script = """
+        $ErrorActionPreference = 'Stop'
+        . ./scripts/admin_evaluation_common.ps1
+
+        function Invoke-WebRequest {
+            $exception = [System.InvalidOperationException]::new('HTTP 404')
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+                if ($null -ne $script:firebaseDate) { $response.Headers.Date = $script:firebaseDate }
+            } else {
+                $headers = [System.Net.WebHeaderCollection]::new()
+                if ($null -ne $script:firebaseDate) { $headers['Date'] = $script:firebaseDate.ToString('r') }
+                $response = [pscustomobject]@{ Headers = $headers }
+            }
+            Add-Member -InputObject $exception -NotePropertyName Response -NotePropertyValue $response
+            throw $exception
+        }
+
+        $script:firebaseDate = [DateTimeOffset]::UtcNow
+        Assert-AdminEvaluationClock
+        $script:firebaseDate = $script:firebaseDate.AddMinutes(-2)
+        try {
+            Assert-AdminEvaluationClock
+            throw 'Accepted a skewed clock.'
+        } catch {
+            if ($_.Exception.Message -notlike 'Synchronize the Windows clock*') { throw }
+        }
+        $script:firebaseDate = $null
+        try {
+            Assert-AdminEvaluationClock
+            throw 'Accepted a missing Date.'
+        } catch {
+            if ($_.Exception.Message -ne 'Firebase did not provide a clock reference.') { throw }
+        }
+        exit 0
+    """
+    result = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-EncodedCommand",
+         base64.b64encode(script.encode("utf-16-le")).decode("ascii")], cwd=ROOT,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_usb_tls_preparation_preserves_existing_identity_and_rejects_expired_or_incomplete_pair(
+        tmp_path, monkeypatch):
+    prepare_admin_usb_tls.prepare(tmp_path)
+    certificate = tmp_path / "cert.pem"
+    original = certificate.read_bytes()
+    prepare_admin_usb_tls.prepare(tmp_path)
+    assert certificate.read_bytes() == original
+
+    class FutureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=366)
+
+    monkeypatch.setattr(prepare_admin_usb_tls, "datetime", FutureClock)
+    with pytest.raises(SystemExit, match="outside its validity period"):
+        prepare_admin_usb_tls.prepare(tmp_path)
+
+    (tmp_path / "key.pem").unlink()
+    with pytest.raises(SystemExit, match="Incomplete USB TLS identity"):
+        prepare_admin_usb_tls.prepare(tmp_path)
+    assert certificate.read_bytes() == original

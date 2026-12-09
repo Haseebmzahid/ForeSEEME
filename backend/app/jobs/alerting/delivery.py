@@ -230,6 +230,15 @@ class DeliveryWorker:
     def drain(self, *, metrics=None, outcomes=None, can_take_page=None):
         """Process due work in fixed windows, including abandoned reservations."""
         counts = outcomes if outcomes is not None else Counter()
+        if can_take_page is None or can_take_page():
+            if self.lease is not None:
+                self.lease.check()
+            recovered, failed = self.repository.recover_fanout(self.clock(), self.limits.batch_size)
+            if metrics is not None:
+                if recovered:
+                    metrics["fanout_recovered"] += recovered
+                if failed:
+                    metrics["fanout_retry_failed"] += failed
         with ThreadPoolExecutor(max_workers=self.limits.concurrency) as pool:
             while can_take_page is None or can_take_page():
                 if self.lease is not None:
@@ -305,11 +314,17 @@ class DeliveryWorker:
             if self.clock() >= row["dueAt"]:
                 return None
             try:
+                data = {
+                    "recipientUid": row["uid"], "alertId": row["pushId"],
+                    "notificationType": "risk_alert",
+                }
+                if registration.risk_sync:
+                    data["riskSync"] = "1"
                 result = self.sender.send(
                     token=registration.token,
                     title=PUSH_TITLE,
                     body=PUSH_BODY,
-                    data={"recipientUid": row["uid"], "alertId": row["pushId"]},
+                    data=data,
                 )
             except LeaseLost:
                 raise

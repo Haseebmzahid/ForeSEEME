@@ -20,6 +20,7 @@ class Registration:
     token: str = field(repr=False)
     auth_time: int
     generation: str
+    risk_sync: bool = False
 
 
 class RegistrationConflict(Exception):
@@ -43,7 +44,7 @@ class RegistrationStore:
         )
         return snapshot.to_dict()["throughAuthTime"] if snapshot.exists else -1
 
-    def register(self, uid: str, auth_time: int, token: str, previous_token=None):
+    def register(self, uid: str, auth_time: int, token: str, previous_token=None, *, risk_sync=False):
         ref = self._reference(token)
         previous = (
             self._reference(previous_token)
@@ -71,7 +72,11 @@ class RegistrationStore:
                 transaction.set(ref, {
                     "uid": uid, "token": token, "authTime": auth_time,
                     "generation": generation, "updatedAt": firestore.SERVER_TIMESTAMP,
+                    **({"riskSync": True} if risk_sync else {}),
                 })
+            elif risk_sync != (current.get("riskSync") is True):
+                # Update the transport without invalidating queued deliveries.
+                transaction.set(ref, {"riskSync": risk_sync}, merge=True)
             if previous and (not prior or self._owned(prior, uid, auth_time)):
                 self._retire(transaction, previous, uid, auth_time)
 
@@ -123,7 +128,7 @@ class RegistrationStore:
             if (isinstance(token, str) and token and type(auth_time) is int
                     and auth_time > cutoff and isinstance(generation, str)
                     and snapshot.id == registration_id(token)):
-                registrations.append(Registration(uid, token, auth_time, generation))
+                registrations.append(Registration(uid, token, auth_time, generation, data.get("riskSync") is True))
         return tuple(registrations)
 
     def is_current(self, registration: Registration) -> bool:

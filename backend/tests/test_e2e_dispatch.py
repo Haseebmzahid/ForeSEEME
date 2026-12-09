@@ -99,15 +99,6 @@ class FakeRepository(MemoryDeliveries):
     def has_dispatch(self, log_id):
         return log_id in self.logs
 
-    def recently_sent(self, uid, category, since):
-        return any(
-            b["uid"] == uid
-            and b["category"] == category
-            and b["status"] == "sent"
-            and b["createdAt"] >= since
-            for b in self.logs.values()
-        )
-
     def is_current_registration(self, registration):
         return registration.uid not in self.pruned
 
@@ -149,7 +140,7 @@ def _directory():
                 _user("asthma_ok", "Lahore", ["Asthma"]),            # → sent
                 _user("healthy", "Lahore", ["None"]),                 # no condition
                 _user("resp_off", "Lahore", ["Asthma"], resp_disabled),  # consent off
-                _user("no_token", "Lahore", ["Asthma"], token=None),  # undeliverable
+                _user("no_token", "Lahore", ["Asthma"], token=None),  # inbox only
             ],
             "Karachi": [_user("steady", "Karachi", ["Asthma"])],      # no transition
             "Islamabad": [_user("htn_ok", "Islamabad", ["Hypertension"])],  # → sent
@@ -175,7 +166,9 @@ def test_pipeline_targets_only_vulnerable_consenting_users() -> None:
     sent = {o.uid for o in outcomes if o.status == "sent"}
     assert sent == {"asthma_ok", "htn_ok"}  # and no one else
     assert len(sender.sends) == 2
-    assert len(repo.alerts) == 2
+    assert len(repo.alerts) == 3
+    assert {uid for uid, _ in repo.alerts} == {"asthma_ok", "htn_ok", "no_token"}
+    assert [o.status for o in outcomes if o.uid == "no_token"] == ["skipped_no_token"]
 
     # Inbox doc shape matches the frozen contract the Flutter inbox reads.
     resp = repo.alerts[("asthma_ok", "asthma_ok__Lahore_2026-06-30__respiratory")]
@@ -196,11 +189,11 @@ def test_repeated_runs_produce_no_spam_and_no_duplicates() -> None:
     for _ in range(5):  # scheduler fires the same estimates five times
         outcomes = _run(history, directory, sender, repo)
 
-    # Still exactly two deliveries and two inbox docs after five runs.
+    # Still exactly two deliveries and three inbox docs after five runs.
     assert len(sender.sends) == 2
-    assert len(repo.alerts) == 2
+    assert len(repo.alerts) == 3
     # Every re-run is short-circuited by the per-estimate idempotency key.
-    assert all(o.status == "skipped_idempotent" for o in outcomes if o.uid in {"asthma_ok", "htn_ok"})
+    assert all(o.status == "skipped_idempotent" for o in outcomes)
 
 
 def test_second_event_within_24h_is_throttled_end_to_end() -> None:

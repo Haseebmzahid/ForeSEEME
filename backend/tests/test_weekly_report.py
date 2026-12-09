@@ -163,7 +163,10 @@ def test_weekly_fans_out_with_neutral_copy_and_one_private_inbox():
     for send in sender.sent:
         assert send["title"] == PUSH_TITLE
         assert send["body"] == PUSH_BODY
-        assert send["data"] == {"recipientUid": user.uid, "alertId": alert["pushId"]}
+        assert send["data"] == {
+            "recipientUid": user.uid, "alertId": alert["pushId"],
+            "notificationType": "weekly_report",
+        }
     assert "Lahore" in alert["title"]
     assert "environmental" in alert["body"]
 

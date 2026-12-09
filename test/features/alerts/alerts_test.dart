@@ -30,7 +30,7 @@ class TestUser extends Fake implements User {
 
 class FakePushMessagingService implements PushMessagingService {
   NotificationPermissionStatus status = NotificationPermissionStatus.granted;
-  String token = 'device-one';
+  String? token = 'device-one';
   final _refresh = StreamController<String>.broadcast();
   int subscriptions = 0;
   Completer<void>? permissionGate;
@@ -75,6 +75,7 @@ class RecordingSessionApi extends SessionApiClient {
     String bearer,
     String token, {
     String? previousToken,
+    bool riskSync = false,
   }) async {
     if (failRegister) throw StateError('connection failed');
     registrations.add((bearer, token, previousToken));
@@ -120,6 +121,9 @@ void main() {
           notificationAuthUserProvider.overrideWithValue(() => active),
           pushMessagingServiceProvider.overrideWithValue(messaging),
           sessionApiClientProvider.overrideWithValue(api),
+          requestLocalAlertPermissionProvider.overrideWithValue(
+            messaging.requestPermission,
+          ),
         ],
       );
       container.listen(alertsControllerProvider, (_, _) {});
@@ -139,6 +143,7 @@ void main() {
       final controller = container.read(alertsControllerProvider.notifier);
       await controller.enableNotifications();
       await controller.enableNotifications();
+      await pumpEventQueue();
       expect(messaging.subscriptions, 1);
       messaging.rotate('device-two');
       await pumpEventQueue();
@@ -214,6 +219,7 @@ void main() {
         final a = active!;
         final controller = container.read(alertsControllerProvider.notifier);
         await controller.enableNotifications();
+        await pumpEventQueue();
         a.bearerGate = Completer<String?>();
         messaging.rotate('device-two');
         await pumpEventQueue();
@@ -243,10 +249,26 @@ void main() {
       expect(messaging.subscriptions, 0);
     });
 
+    test('a missing FCM token does not affect local permission', () async {
+      messaging.token = null;
+      final controller = container.read(alertsControllerProvider.notifier);
+      expect(
+        await controller.enableNotifications(),
+        NotificationPermissionStatus.granted,
+      );
+      await pumpEventQueue();
+      expect(api.registrations, isEmpty);
+      expect(messaging.subscriptions, 1);
+    });
+
     test('registration failure is safe and can be retried', () async {
       api.failRegister = true;
       final controller = container.read(alertsControllerProvider.notifier);
-      await expectLater(controller.enableNotifications(), throwsStateError);
+      expect(
+        await controller.enableNotifications(),
+        NotificationPermissionStatus.granted,
+      );
+      await pumpEventQueue();
       api.failRegister = false;
       await controller.syncGrantedPermission();
       expect(api.registrations, [('bearer-a', 'device-one', null)]);

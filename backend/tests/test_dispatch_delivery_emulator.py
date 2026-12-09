@@ -5,7 +5,10 @@ from uuid import uuid4
 
 import pytest
 
-from app.jobs.alerting.delivery import COLLECTION, DeliveryLimits, DeliveryWorker
+from google.cloud.firestore_v1.base_query import FieldFilter
+
+from app.jobs.alerting import firestore_deliveries
+from app.jobs.alerting.delivery import COLLECTION, RETRY_DELAY, DeliveryLimits, DeliveryWorker, chunks
 from app.jobs.alerting.messaging import SendResult
 from app.jobs.alerting.worker_lease import LeaseLost, WorkerLease
 from app.jobs.dispatch_alerts import FirestoreDispatchRepository
@@ -93,6 +96,156 @@ def test_approved_system_update_publish_and_withdraw(firestore):
     finally:
         item.delete()
         audit.delete()
+
+
+@pytest.mark.parametrize("registrations", [(), None], ids=["known-empty", "deferred-lookup"])
+def test_tokenless_inbox_publication_is_atomic_and_throttles(firestore, registrations):
+    uid = uuid4().hex
+    event_id = f"{uid}__estimate__respiratory"
+    now = Clock()()
+    item = firestore.collection("userAlerts").document(uid).collection("items").document(event_id)
+    event = firestore.collection("alertDispatchLog").document(event_id)
+    log = {
+        "uid": uid, "category": "respiratory", "createdAt": now,
+        "status": "queued" if registrations is None else "skipped_no_token",
+    }
+    inbox = {"category": "respiratory", "createdAt": now, "pushId": uuid4().hex}
+    repo = FirestoreDispatchRepository(firestore)
+    try:
+        assert repo.enqueue_dispatch(event_id, log, inbox, registrations, now)
+        assert not repo.enqueue_dispatch(event_id, log, inbox, registrations, now)
+        assert item.get().to_dict() == inbox
+        assert event.get().get("status") == "skipped_no_token"
+        assert repo.recently_published(uid, "respiratory", now - timedelta(hours=1))
+        assert not repo.recently_published(uid, "cardiovascular", now - timedelta(hours=1))
+    finally:
+        event.delete()
+        item.delete()
+
+
+def _fanout_fixture(firestore, count, now):
+    uid = uuid4().hex
+    event_id = f"{uid}__estimate__respiratory"
+    category = "respiratory"
+    log = {"uid": uid, "category": category, "status": "queued", "createdAt": now}
+    inbox = {"category": category, "createdAt": now, "pushId": uuid4().hex, "read": False}
+    registrations = [Registration(uid, f"{uid}-{i}", 25, "first") for i in range(count)]
+    event = firestore.collection("alertDispatchLog").document(event_id)
+    item = firestore.collection("userAlerts").document(uid).collection("items").document(event_id)
+    rows = firestore.collection(COLLECTION).where(filter=FieldFilter("eventId", "==", event_id))
+    return event, item, rows, log, inbox, registrations
+
+
+def _delete_docs(firestore, refs):
+    for group in chunks(refs, 200):
+        batch = firestore.batch()
+        for ref in group:
+            batch.delete(ref)
+        batch.commit(timeout=10)
+
+
+@pytest.mark.parametrize("count", [1, 499, 500, 1200])
+def test_large_fanout_keeps_publication_and_bounds_writes(firestore, monkeypatch, count):
+    now = Clock()()
+    event, item, rows, log, inbox, registrations = _fanout_fixture(firestore, count, now)
+    repo = FirestoreDispatchRepository(firestore)
+    stage = repo._stage_fanout_chunk
+    batch_sizes = []
+
+    def observe_batch(event_ref, records):
+        assert item.get().to_dict() == inbox
+        assert event.get().exists
+        batch_sizes.append(len(records) + 1)  # The last write updates the event.
+        stage(event_ref, records)
+
+    monkeypatch.setattr(repo, "_stage_fanout_chunk", observe_batch)
+    try:
+        assert repo.enqueue_dispatch(event.id, log, inbox, registrations, now)
+        assert not repo.enqueue_dispatch(event.id, log, {**inbox, "pushId": "new"}, registrations, now)
+        assert item.get().to_dict() == inbox
+        assert len(rows.get()) == count
+        assert max(batch_sizes) <= firestore_deliveries.FANOUT_BATCH_SIZE + 1
+        assert sum(size - 1 for size in batch_sizes) == count
+        parent = event.get().to_dict()
+        assert parent["deliveryStates"] == {"queued": count}
+        assert "fanoutDueAt" not in parent
+    finally:
+        _delete_docs(firestore, [event, item, *(row.reference for row in rows.get())])
+
+
+@pytest.mark.parametrize("failure,committed", [(0, False), (1, False), (2, False), (2, True)])
+def test_worker_recovers_partial_fanout_without_republishing(firestore, monkeypatch, failure, committed):
+    # A small chunk size exercises real multi-transaction recovery with few fixtures.
+    monkeypatch.setattr(firestore_deliveries, "FANOUT_BATCH_SIZE", 2)
+    clock = Clock()
+    now = clock()
+    event, item, rows, log, inbox, registrations = _fanout_fixture(firestore, 5, now)
+    registration_refs = []
+    for registration in registrations:
+        ref = firestore.collection(REGISTRATIONS).document(registration_id(registration.token))
+        ref.set({"uid": registration.uid, "token": registration.token, "authTime": 25, "generation": "first"})
+        registration_refs.append(ref)
+
+    repo = FirestoreDispatchRepository(firestore)
+    stage = repo._stage_fanout_chunk
+    attempted_chunks = 0
+
+    def interrupt_batch(event_ref, records):
+        nonlocal attempted_chunks
+        attempted_chunks += 1
+        if attempted_chunks == failure:
+            if committed:
+                stage(event_ref, records)
+            raise TimeoutError("simulated staging interruption")
+        stage(event_ref, records)
+
+    def fail_lookup(_uid):
+        assert item.get().exists
+        raise TimeoutError("simulated registration lookup failure")
+
+    if failure == 0:
+        monkeypatch.setattr(repo._registrations, "for_user", fail_lookup)
+    monkeypatch.setattr(repo, "_stage_fanout_chunk", interrupt_batch)
+    try:
+        assert repo.enqueue_dispatch(event.id, log, inbox, None, now)
+        assert item.get().to_dict() == inbox
+        assert repo.has_dispatch(event.id)
+        assert repo.recently_published(log["uid"], log["category"], now - timedelta(hours=1))
+        partial = rows.get()
+        expected = max(0, failure - 1 + int(committed)) * 2
+        assert len(partial) == expected
+        assert event.get().get("fanoutDueAt") == now + RETRY_DELAY
+        assert not repo.enqueue_dispatch(event.id, log, inbox, registrations, now)
+
+        # Deliver one staged row before recovery. Retrying must leave it terminal.
+        first_token_id = None
+        if partial:
+            first = partial[0]
+            first_token_id = first.get("registrationId")
+            claimed = repo.claim_delivery(first.id, now)
+            repo.finish_delivery(first.id, claimed["attempts"], SendResult("sent", "first"), now)
+        item.update({"read": True})
+
+        clock.advance(int(RETRY_DELAY.total_seconds()))
+        repo = FirestoreDispatchRepository(firestore)
+        monkeypatch.setattr(repo, "eligibility_rejection", lambda row, registration: None)
+        sender = Sender(lambda *_: SendResult("sent", "fixture"))
+        worker = DeliveryWorker(
+            repo, sender, DeliveryLimits(batch_size=5, concurrency=1), clock=clock, pace=lambda: None,
+        )
+        assert worker.drain() == {"sent": 5 - int(first_token_id is not None)}
+        assert worker.drain() == {}
+        assert all(calls == 1 for calls in sender.calls.values())
+        if first_token_id is not None:
+            first_token = next(r.token for r in registrations if registration_id(r.token) == first_token_id)
+            assert sender.calls[first_token] == 0
+        assert event.get().get("deliveryCounts")["sent"] == 5
+        assert "fanoutDueAt" not in event.get().to_dict()
+        final_rows = rows.get()
+        assert len(final_rows) == 5 and all(row.get("attempts") == 1 for row in final_rows)
+        assert item.get().to_dict() == {**inbox, "read": True}
+    finally:
+        _delete_docs(firestore, [event, item, *registration_refs, *(row.reference for row in rows.get())])
 
 
 @pytest.mark.parametrize("change", [
@@ -197,8 +350,8 @@ def test_durable_registration_claim_and_inbox(firestore, change):
         assert delivery["attempts"] == 2 and delivery["state"] == expected
         assert "token" not in delivery and "dueAt" not in delivery
         assert "pendingRetryAt" not in delivery
+        assert inbox_ref.get().to_dict() == {**inbox, "read": True}
         if change:
-            assert not inbox_ref.get().exists
             assert delivery["retryResult"]["classification"] == {
                 "owner": "registration_no_longer_current",
                 "generation": "registration_no_longer_current",
@@ -209,8 +362,6 @@ def test_durable_registration_claim_and_inbox(firestore, change):
                 "condition": "recipient_vulnerability_changed",
                 "risk": "risk_event_no_longer_current",
             }[change]
-        else:
-            assert inbox_ref.get().to_dict() == {**inbox, "read": True}
         event = event_ref.get().to_dict()
         assert event["status"] == expected
         assert event["riskEstimateId"] == log["riskEstimateId"]

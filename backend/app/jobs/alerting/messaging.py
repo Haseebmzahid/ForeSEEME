@@ -226,13 +226,14 @@ class SingleAttemptFcmSender:
         from google.auth.exceptions import TransportError
         from requests import exceptions as request_errors
 
+        # Capable clients present the Firestore item through their local ledger.
+        message = {"token": token, "data": data}
+        if data.get("riskSync") != "1":
+            message["notification"] = {"title": title, "body": with_push_disclaimer(body)}
         try:
             response = self._session().post(
                 self._url,
-                json={"message": {
-                    "token": token, "notification": {"title": title, "body": with_push_disclaimer(body)},
-                    "data": data,
-                }},
+                json={"message": message},
                 timeout=(3, 10), allow_redirects=False,
             )
         except request_errors.Timeout:

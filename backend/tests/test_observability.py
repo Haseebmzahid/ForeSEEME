@@ -310,9 +310,6 @@ class _FakeDispatchRepo(MemoryDeliveries):
     def has_dispatch(self, log_id):
         return log_id in self.logs
 
-    def recently_sent(self, uid, category, since):
-        return False
-
     def is_current_registration(self, registration):
         return registration.uid not in self.pruned
 

@@ -1,7 +1,7 @@
 """Personalized alert dispatch engine (Sprint 4, Prompt 2).
 
 Scheduled backend job (sibling of ``compute_risk``) that turns a city risk
-*transition* into a personalized, consented FCM alert with a **cited**
+*transition* into a personalized, consented inbox alert with a **cited**
 recommendation, then audits the attempt (``alertDispatchLog``) and writes the
 in-app inbox doc (``userAlerts``) before delivery. Runs only on the backend via the
 firebase-admin service account; **Flutter never dispatches**.
@@ -95,7 +95,7 @@ class DispatchRepository(Protocol):
     # Ledger reads for the throttle/idempotency gate (Prompt 3).
     def has_dispatch(self, log_id: str) -> bool: ...
 
-    def recently_sent(self, uid: str, category: str, since: datetime) -> bool: ...
+    def recently_published(self, uid: str, category: str, since: datetime) -> bool: ...
 
     # Token hygiene (Prompt 3): drop a token FCM reported as unregistered.
     def is_current_registration(self, registration: Registration) -> bool: ...
@@ -113,6 +113,7 @@ class RiskDispatchRepository(DispatchRepository, Protocol):
     def enqueue_dispatch(self, event_id, log, inbox, registrations, now) -> bool: ...
     def skip_dispatch(self, event_id, body) -> bool: ...
     def dispatch_statuses(self, ids): ...
+    def recover_fanout(self, now, limit): ...
     def due_deliveries(self, now, limit): ...
     def oldest_overdue_retry(self, now): ...
     def claim_delivery(self, key, now): ...
@@ -200,7 +201,9 @@ def run(
         recorded = repository.dispatch_statuses(ids)
         for outcome in batch:
             if record := recorded.get(outcome.log_id):
-                outcome.status = record["status"]
+                outcome.status = (
+                    "fanout_pending" if "fanoutDueAt" in record else record["status"]
+                )
                 counts = record.get("deliveryCounts", {})
                 outcome.failed_deliveries = counts.get("failed", 0) + counts.get("token_invalid", 0)
     phases.delivery += perf_counter() - started
@@ -232,15 +235,19 @@ def _enqueue(target, latest, user, repository, now):
         title, body = build_inbox_copy(target, recommendation)
         inbox = _alert_body(target, latest, recommendation, title, body, now)
         inbox["pushId"] = uuid4().hex
-        log = _log_body(target, latest, recommendation, SendResult("queued"), now)
-        if not repository.enqueue_dispatch(log_id, log, inbox, user.registrations, now):
-            outcome.status = "skipped_idempotent"
+        no_registrations = user.registrations is not None and not user.registrations
+        status = "skipped_no_token" if no_registrations else "queued"
+        log = _log_body(target, latest, recommendation, SendResult(status), now)
+        won = repository.enqueue_dispatch(log_id, log, inbox, user.registrations, now)
+        outcome.status = status if won else "skipped_idempotent"
     return outcome
 
 
 def _enqueue_safely(item, repository, now):
     try:
         return _enqueue(*item, repository, now)
+    except LeaseLost:
+        raise
     except Exception as exc:
         target, latest, _ = item
         key = dispatch_key(target.uid, latest.doc_id, target.category)
@@ -250,18 +257,22 @@ def _enqueue_safely(item, repository, now):
 
 def send_registered(
     user: TargetUser, push_ref: str, sender: FcmSender, repository: DispatchRepository,
+    *, notification_type: str,
 ) -> tuple[SendResult, dict[str, int]]:
     """Fan out under one user-level dispatch claim and one inbox document."""
     counts = {status: 0 for status in ("sent", "failed", "token_invalid", "stale", "prune_failed")}
     message_id = None
-    for registration in user.registrations:
+    for registration in user.registrations or ():
         try:
             if not repository.is_current_registration(registration):
                 counts["stale"] += 1
                 continue
             result = sender.send(
                 token=registration.token, title=PUSH_TITLE, body=PUSH_BODY,
-                data={"recipientUid": user.uid, "alertId": push_ref},
+                data={
+                    "recipientUid": user.uid, "alertId": push_ref,
+                    "notificationType": notification_type,
+                },
                 still_current=lambda: repository.is_current_registration(registration),
             )
             counts[result.status] += 1
@@ -388,9 +399,9 @@ def classify_run(outcomes: list[DispatchOutcome], metrics: Counter) -> str:
         return observability.STATUS_FAILED
     if (any(metrics[key] for key in (
         "targeting_failed", "delivery_storage_error", "delivery_undelivered",
-        "delivery_retry_scheduled", "delivery_token_invalid",
+        "delivery_retry_scheduled", "delivery_token_invalid", "fanout_retry_failed",
     )) or any(
-        o.status in {"failed", "enqueue_failed", "queued", "retry_scheduled", "token_invalid"}
+        o.status in {"failed", "enqueue_failed", "queued", "retry_scheduled", "token_invalid", "fanout_pending"}
         or o.failed_deliveries for o in outcomes
     )):
         return observability.STATUS_DEGRADED
@@ -515,10 +526,13 @@ class FirestoreRiskHistoryProvider:
 class FirestoreUserDirectory:
     """Join the existing profile and registration sources in bounded windows."""
 
-    def __init__(self, db, limits: DeliveryLimits = DeliveryLimits()) -> None:
+    def __init__(
+        self, db, limits: DeliveryLimits = DeliveryLimits(), *, defer_registrations=False,
+    ) -> None:
         self._db = db
         self._registrations = RegistrationStore(db)
         self._limits = limits
+        self._defer_registrations = defer_registrations
 
     def users_in_city(self, city: str) -> list[TargetUser]:
         users = []
@@ -547,7 +561,14 @@ class FirestoreUserDirectory:
         profile = self._profile(user_doc.id)
         if profile.get("city") != city:
             return None
-        return self._target_user(user_doc, profile, self._registrations.for_user(user_doc.id))
+        if self._defer_registrations:
+            return self._target_user(user_doc, profile, None)
+        try:
+            registrations = self._registrations.for_user(user_doc.id)
+        except Exception as exc:
+            logger.warning("risk_registration_lookup_failed (%s)", type(exc).__name__)
+            registrations = ()
+        return self._target_user(user_doc, profile, registrations)
 
     def current_user(self, registration):
         uid = registration.uid
@@ -610,23 +631,17 @@ class FirestoreDispatchRepository(FirestoreDeliveries):
     def has_dispatch(self, log_id: str) -> bool:
         return self._db.collection(COLLECTION_LOG).document(log_id).get().exists
 
-    def recently_sent(self, uid: str, category: str, since: datetime) -> bool:
-        from firebase_admin import firestore
+    def recently_published(self, uid: str, category: str, since: datetime) -> bool:
         from google.cloud.firestore_v1.base_query import FieldFilter
 
-        # Needs the composite index (uid, category, status, createdAt) in
-        # firestore.indexes.json.
-        snapshot = (
-            self._db.collection(COLLECTION_LOG)
-            .where(filter=FieldFilter("uid", "==", uid))
-            .where(filter=FieldFilter("category", "==", category))
-            .where(filter=FieldFilter("status", "==", "sent"))
+        # The inbox records publication even when FCM is absent or fails.
+        # Its single-field timestamp query can use the existing default index.
+        recent = (
+            self._db.collection(COLLECTION_USER_ALERTS).document(uid).collection("items")
             .where(filter=FieldFilter("createdAt", ">=", since))
-            .order_by("createdAt", direction=firestore.Query.DESCENDING)
-            .limit(1)
-            .get()
+            .get(timeout=5)
         )
-        return len(list(snapshot)) > 0
+        return any((doc.to_dict() or {}).get("category") == category for doc in recent)
 
     def is_current_registration(self, registration: Registration) -> bool:
         return self._registrations.is_current(registration)
@@ -699,7 +714,7 @@ def run_delivery_worker(worker, heartbeat, watch_seconds):
         error = "queue_unavailable"
     if status == observability.STATUS_OK and (
         counts["storage_error"] or counts["undelivered"] or counts["token_invalid"]
-        or counts["retry_scheduled"]
+        or counts["retry_scheduled"] or metrics["fanout_retry_failed"]
     ):
         status = observability.STATUS_DEGRADED
     report = observability.RunReport(
@@ -798,7 +813,7 @@ def report_dispatch(db, args, lease, heartbeat, repository, sender, limits):
 
     report, outcomes = run_and_report(
         history=FirestoreRiskHistoryProvider(db),
-        directory=FirestoreUserDirectory(db, limits),
+        directory=FirestoreUserDirectory(db, limits, defer_registrations=True),
         sender=sender,
         repository=repository,
         limits=limits,

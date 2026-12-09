@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+
 import 'package:fyp_foreseeme/features/alerts/domain/models/incoming_alert.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/services/alert_analytics.dart';
 import 'package:fyp_foreseeme/features/alerts/domain/services/alert_presenter.dart';
@@ -28,6 +30,9 @@ class FcmMessageHandler {
       String pushId,
     )
     resolveInboxRoute,
+    Future<({String id, String route})?> Function(String uid, String id)?
+    resolveLocalInboxRoute,
+    Future<bool> Function(IncomingAlert message)? syncForegroundRisk,
     AlertAnalytics? analytics,
     Future<void> Function(String uid, String alertId)? markRead,
   }) : _messaging = messaging,
@@ -36,6 +41,8 @@ class FcmMessageHandler {
        _currentUid = currentUid,
        _restoredUid = restoredUid,
        _resolveInboxRoute = resolveInboxRoute,
+       _resolveLocalInboxRoute = resolveLocalInboxRoute,
+       _syncForegroundRisk = syncForegroundRisk,
        _analytics = analytics,
        _markRead = markRead;
 
@@ -46,6 +53,9 @@ class FcmMessageHandler {
   final Future<String?> Function() _restoredUid;
   final Future<({String id, String route})?> Function(String uid, String pushId)
   _resolveInboxRoute;
+  final Future<({String id, String route})?> Function(String uid, String id)?
+  _resolveLocalInboxRoute;
+  final Future<bool> Function(IncomingAlert message)? _syncForegroundRisk;
   final AlertAnalytics? _analytics;
 
   /// Marks the tapped push's underlying `userAlerts` doc read (S6A-01), so the
@@ -86,6 +96,18 @@ class FcmMessageHandler {
 
   Future<void> _displayNeutral(IncomingAlert alert) async {
     try {
+      final typedWeekly =
+          !alert.isRiskPush &&
+          alert.notificationType == IncomingAlert.weeklyReportType;
+      if (!typedWeekly) {
+        final handled = await _syncForegroundRisk?.call(alert);
+        if (alert.isRiskPush ||
+            alert.notificationType != null ||
+            handled != false) {
+          return;
+        }
+      }
+      if (!_isRecipient(alert.data)) return;
       await _presenter.showForegroundAlert(
         IncomingAlert(
           data: {
@@ -99,7 +121,7 @@ class FcmMessageHandler {
         ),
       );
     } catch (_) {
-      // A local display failure must not interrupt the message stream.
+      debugPrint('Could not present a foreground push notification.');
     }
   }
 
@@ -114,23 +136,28 @@ class FcmMessageHandler {
       final id = value['alertId'];
       if (uid is! String || id is! String) return;
       if (restoring && await _restoredUid() != uid) return;
-      await _route(IncomingAlert(data: {'recipientUid': uid, 'alertId': id}));
+      await _route(
+        IncomingAlert(data: {'recipientUid': uid, 'alertId': id}),
+        firestoreItem: value['firestoreItem'] == '1',
+      );
     } catch (_) {
       // Ignore invalid local notification data.
     }
   }
 
-  Future<void> _route(IncomingAlert alert) async {
+  Future<void> _route(IncomingAlert alert, {bool firestoreItem = false}) async {
     if (!_isRecipient(alert.data)) return;
     final uid = alert.data['recipientUid']!;
     final alertId = alert.data['alertId'];
     if (alertId == null || alertId.isEmpty || alertId.contains('/')) return;
     ({String id, String route})? inboxAlert;
     try {
-      inboxAlert = await _resolveInboxRoute(
-        uid,
-        alertId,
-      ).timeout(const Duration(seconds: 5));
+      final resolve = firestoreItem
+          ? _resolveLocalInboxRoute
+          : _resolveInboxRoute;
+      inboxAlert = await resolve
+          ?.call(uid, alertId)
+          .timeout(const Duration(seconds: 5));
     } catch (_) {
       // The sender can finish writing the inbox after the push arrives.
     }

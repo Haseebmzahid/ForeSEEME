@@ -8,13 +8,16 @@ import 'package:fyp_foreseeme/features/alerts/domain/services/alert_presenter.da
 import 'package:fyp_foreseeme/features/alerts/domain/services/push_messaging_service.dart';
 import 'package:fyp_foreseeme/features/alerts/presentation/services/fcm_message_handler.dart';
 
-IncomingAlert _alert({String recipient = 'u1', String id = 'example-alert'}) =>
-    IncomingAlert(
-      data: {'recipientUid': recipient, 'alertId': id},
-      title: 'Private example title',
-      body: 'Private example detail.',
-      messageId: 'm1',
-    );
+IncomingAlert _alert({
+  String recipient = 'u1',
+  String id = 'example-alert',
+  String? type,
+}) => IncomingAlert(
+  data: {'recipientUid': recipient, 'alertId': id, 'notificationType': ?type},
+  title: 'Private example title',
+  body: 'Private example detail.',
+  messageId: 'm1',
+);
 
 class FakeMessaging implements PushMessagingService {
   final _foreground = StreamController<IncomingAlert>.broadcast();
@@ -63,6 +66,7 @@ void main() {
 
   FcmMessageHandler build({
     Future<({String id, String route})?> Function(String, String)? resolver,
+    Future<bool> Function(IncomingAlert)? syncForegroundRisk,
   }) => FcmMessageHandler(
     messaging: messaging,
     presenter: presenter,
@@ -74,6 +78,7 @@ void main() {
         (uid, id) async =>
             (id: id, route: id == 'weekly' ? '/weekly-report' : '/resources'),
     markRead: (uid, id) async => marked.add((uid, id)),
+    syncForegroundRisk: syncForegroundRisk,
   );
 
   setUp(() {
@@ -86,11 +91,17 @@ void main() {
   tearDown(() => handler.dispose());
 
   test(
-    'foreground for the active recipient is displayed with neutral copy',
+    'weekly foreground uses neutral copy without a Firestore lookup and taps still mark read',
     () async {
-      handler = build();
+      handler = build(
+        syncForegroundRisk: (_) async {
+          fail('Typed weekly reports must bypass the risk sync lookup');
+        },
+      );
       await handler.start();
-      messaging.emitForeground(_alert());
+      messaging.emitForeground(
+        _alert(id: 'weekly', type: IncomingAlert.weeklyReportType),
+      );
       await pumpEventQueue();
 
       expect(presenter.shown.single.title, 'ForeSeeMe update');
@@ -101,6 +112,23 @@ void main() {
       expect(presenter.shown.single.body, isNot(contains('Private')));
       expect(navigated, isEmpty);
       expect(marked, isEmpty);
+      await handler.openLocalPayload(
+        '{"recipientUid":"u1","alertId":"weekly"}',
+      );
+      expect(navigated, ['/weekly-report']);
+      expect(marked, [('u1', 'weekly')]);
+    },
+  );
+
+  test(
+    'untyped and unknown pushes without a confirmed weekly report stay silent',
+    () async {
+      handler = build();
+      await handler.start();
+      messaging.emitForeground(_alert());
+      messaging.emitForeground(_alert(type: 'unknown'));
+      await pumpEventQueue();
+      expect(presenter.shown, isEmpty);
     },
   );
 
@@ -119,6 +147,28 @@ void main() {
       expect(marked, [('u1', 'example-alert'), ('u1', 'weekly')]);
     },
   );
+
+  test('local Firestore taps use the document ID and keep read sync', () async {
+    handler = FcmMessageHandler(
+      messaging: messaging,
+      presenter: presenter,
+      navigate: navigated.add,
+      currentUid: () => active,
+      restoredUid: () async => active,
+      resolveInboxRoute: (_, _) async => throw StateError('Old push resolver'),
+      resolveLocalInboxRoute: (uid, id) async {
+        expect((uid, id), ('u1', 'doc-id'));
+        return (id: id, route: '/resources');
+      },
+      markRead: (uid, id) async => marked.add((uid, id)),
+    );
+    await handler.openLocalPayload(
+      '{"recipientUid":"u1","alertId":"doc-id","firestoreItem":"1"}',
+      restoring: true,
+    );
+    expect(navigated, ['/resources']);
+    expect(marked, [('u1', 'doc-id')]);
+  });
 
   test(
     'terminated launch uses the restored UID and server-backed route',

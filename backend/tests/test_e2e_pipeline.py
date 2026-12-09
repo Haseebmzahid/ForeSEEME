@@ -99,15 +99,6 @@ class PipelineStore(MemoryDeliveries):
     def has_dispatch(self, log_id: str) -> bool:
         return log_id in self.logs
 
-    def recently_sent(self, uid: str, category: str, since: datetime) -> bool:
-        return any(
-            b["uid"] == uid
-            and b["category"] == category
-            and b["status"] == "sent"
-            and b["createdAt"] >= since
-            for b in self.logs.values()
-        )
-
     def is_current_registration(self, registration):
         return registration.uid not in self.pruned
 

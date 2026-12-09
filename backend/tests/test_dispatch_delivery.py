@@ -294,7 +294,8 @@ def test_retry_after_http_date_and_malformed_header():
     assert retry_after("-10", NOW) is None
 
 
-def test_http_sender_disables_hidden_retries_and_preserves_payload(monkeypatch):
+@pytest.mark.parametrize("risk_sync", [False, True])
+def test_http_sender_disables_hidden_retries_and_preserves_payload(monkeypatch, risk_sync):
     transport = Mock()
     session_factory = Mock(return_value=transport)
     monkeypatch.setattr(
@@ -311,6 +312,8 @@ def test_http_sender_disables_hidden_retries_and_preserves_payload(monkeypatch):
     transport.post.return_value = response
     sender = SingleAttemptFcmSender(app, clock=Clock())
     data = {"recipientUid": "u1", "alertId": "opaque"}
+    if risk_sync:
+        data["riskSync"] = "1"
 
     result = sender.send(token="synthetic", title=PUSH_TITLE, body=PUSH_BODY, data=data)
 
@@ -319,18 +322,14 @@ def test_http_sender_disables_hidden_retries_and_preserves_payload(monkeypatch):
         credentials, max_refresh_attempts=0, refresh_timeout=5
     )
     assert transport.mount.call_args.args[1].max_retries.total == 0
+    payload = {"token": "synthetic", "data": data}
+    if not risk_sync:
+        payload["notification"] = {
+            "title": PUSH_TITLE, "body": with_push_disclaimer(PUSH_BODY),
+        }
     transport.post.assert_called_once_with(
         "https://fcm.googleapis.com/v1/projects/demo-foreseeme/messages:send",
-        json={
-            "message": {
-                "token": "synthetic",
-                "notification": {
-                    "title": PUSH_TITLE,
-                    "body": with_push_disclaimer(PUSH_BODY),
-                },
-                "data": data,
-            }
-        },
+        json={"message": payload},
         timeout=(3, 10),
         allow_redirects=False,
     )

@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../domain/models/user_alert.dart';
 import '../../domain/repositories/user_alerts_repository.dart';
@@ -53,31 +54,66 @@ class FirestoreUserAlertsRepository implements UserAlertsRepository {
         .limit(1)
         .get(const GetOptions(source: Source.server));
     final doc = snapshot.docs.firstOrNull;
-    return doc == null ? null : UserAlertModel.fromJson(doc.id, doc.data());
+    return doc == null ? null : _parse(doc, fromCache: false);
   }
 
   @override
-  Stream<List<UserAlertModel>> watchAlerts(String uid) {
+  Future<UserAlertModel?> getAlert(String uid, String alertId) async {
+    final doc = await _itemsRef(
+      uid,
+    ).doc(alertId).get(const GetOptions(source: Source.server));
+    return _parse(doc, fromCache: false);
+  }
+
+  @override
+  Future<List<UserAlertModel>> fetchRecentAlerts(String uid) async {
+    final snapshot = await _recent(
+      uid,
+    ).get(const GetOptions(source: Source.server));
+    return _parseSnapshot(snapshot);
+  }
+
+  @override
+  Stream<List<UserAlertModel>> watchAlerts(
+    String uid, {
+    bool serverOnly = false,
+  }) => _recent(uid)
+      .snapshots(includeMetadataChanges: true)
+      .where((snapshot) => !serverOnly || !snapshot.metadata.isFromCache)
+      .map(_parseSnapshot);
+
+  Query<Map<String, dynamic>> _recent(String uid) {
     // Newest first: `createdAt` is a server Timestamp set by the engine, so it
     // sorts chronologically. A real-time snapshot keeps the inbox and its unread
     // badge live without a manual refresh. Capped at `_inboxWindowSize` — see
     // its doc comment; `markAllRead` below intentionally has no such cap since
     // it must act on every unread doc, not just the displayed window.
-    return _itemsRef(uid)
-        .orderBy('createdAt', descending: true)
-        .limit(_inboxWindowSize)
-        .snapshots(includeMetadataChanges: true)
-        .map(
-          (snapshot) => snapshot.docs
-              .where(
-                (doc) => _validInboxItem(
-                  doc.data(),
-                  fromCache: snapshot.metadata.isFromCache,
-                ),
-              )
-              .map((doc) => UserAlertModel.fromJson(doc.id, doc.data()))
-              .toList(),
-        );
+    return _itemsRef(
+      uid,
+    ).orderBy('createdAt', descending: true).limit(_inboxWindowSize);
+  }
+
+  List<UserAlertModel> _parseSnapshot(
+    QuerySnapshot<Map<String, dynamic>> snapshot,
+  ) => [
+    for (final doc in snapshot.docs)
+      ?_parse(doc, fromCache: snapshot.metadata.isFromCache),
+  ];
+
+  UserAlertModel? _parse(
+    DocumentSnapshot<Map<String, dynamic>> doc, {
+    required bool fromCache,
+  }) {
+    final data = doc.data();
+    if (data == null || !_validInboxItem(data, fromCache: fromCache)) {
+      return null;
+    }
+    try {
+      return UserAlertModel.fromJson(doc.id, data);
+    } on TypeError {
+      debugPrint('Skipping an alert with invalid Firestore field types.');
+      return null;
+    }
   }
 
   @override

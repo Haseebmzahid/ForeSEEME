@@ -1,11 +1,15 @@
 """Admin-only Firestore outbox for the risk dispatch job."""
 
+import logging
+
 from firebase_admin import firestore
-from google.api_core.exceptions import AlreadyExists
+from google.api_core.exceptions import AlreadyExists, FailedPrecondition
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.jobs.alerting.delivery import (
     COLLECTION,
+    RETRY_DELAY,
+    chunks,
     claim_change,
     delivery_records,
     result_change,
@@ -19,8 +23,11 @@ from app.notification_registrations import (
     registration_id,
 )
 from app.jobs.alerting.throttle import THROTTLE_WINDOW
+from app.jobs.alerting.worker_lease import LeaseLost
 
 EVENTS = "alertDispatchLog"
+FANOUT_BATCH_SIZE = 200
+logger = logging.getLogger(__name__)
 
 
 class FirestoreDeliveries:
@@ -36,19 +43,19 @@ class FirestoreDeliveries:
         return self._db.collection(EVENTS).document(event_id)
 
     def enqueue_dispatch(self, event_id, log, inbox, registrations, now):
-        records = delivery_records(
-            event_id, log["uid"], inbox["pushId"], registrations, now
-        )
-        if len(records) > 498:
-            raise ValueError("One risk event exceeds the atomic registration limit")
-        batch = self._db.batch()
         event = self._event(event_id)
+        needs_fanout = registrations is None or bool(registrations)
+        batch = self._db.batch()
         batch.create(
             event,
             {
                 **log,
-                "deliveryStates": {"queued": len(records)},
+                "deliveryStates": {},
                 "deliveryCounts": {},
+                **({
+                    "fanoutPushId": inbox["pushId"],
+                    "fanoutDueAt": now + RETRY_DELAY,
+                } if needs_fanout else {}),
             },
         )
         batch.create(
@@ -58,15 +65,124 @@ class FirestoreDeliveries:
             .document(event_id),
             inbox,
         )
-        for key, record in records.items():
-            batch.create(self._delivery(key), {**record, "category": log["category"]})
         try:
             batch.commit(timeout=10)
         except AlreadyExists:
             if not event.get(timeout=5).exists:
                 raise
             return False
+
+        if needs_fanout:
+            try:
+                self._stage_fanout(event, registrations, now)
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                self._log_fanout_failure(event.id, exc)
         return True
+
+    def _stage_fanout(self, event, registrations, now):
+        parent = event.get(timeout=5).to_dict()
+        push_id = (parent or {}).get("fanoutPushId")
+        if push_id is None:
+            return
+        uid = parent["uid"]
+        if registrations is None:
+            registrations = self._registrations.for_user(uid)
+        records = delivery_records(event.id, uid, push_id, registrations, now)
+        # A committed cursor covers all earlier keys. Stable keys and a
+        # cursor in the same transaction prevent retries from resetting rows
+        # that the delivery worker may already have processed.
+        remaining = sorted(key for key in records if key > parent.get("fanoutCursor", ""))
+        for keys in chunks(remaining, FANOUT_BATCH_SIZE):
+            self._stage_fanout_chunk(event, [(key, records[key]) for key in keys])
+        self._stage_fanout_chunk(event, [])
+
+    def _stage_fanout_chunk(self, event, records):
+        if self._lease is not None:
+            self._lease.check()
+
+        @firestore.transactional
+        def stage(transaction):
+            parent = event.get(transaction=transaction, timeout=5).to_dict() or {}
+            if "fanoutPushId" not in parent:
+                return
+            if not records:
+                update = {
+                    "fanoutPushId": firestore.DELETE_FIELD,
+                    "fanoutDueAt": firestore.DELETE_FIELD,
+                    "fanoutCursor": firestore.DELETE_FIELD,
+                }
+                if not parent["deliveryStates"]:
+                    update.update(
+                        status="skipped_no_token",
+                        reason="no current delivery registration",
+                    )
+                transaction.update(event, update)
+                return
+
+            cursor = parent.get("fanoutCursor", "")
+            pending = [(key, row) for key, row in records if key > cursor]
+            if not pending:
+                return
+            for key, row in pending:
+                transaction.create(self._delivery(key), {**row, "category": parent["category"]})
+            update = {
+                "fanoutCursor": pending[-1][0],
+                "deliveryStates.queued": firestore.Increment(len(pending)),
+            }
+            if parent["status"] not in {"sent", "retry_scheduled"}:
+                update.update(status="queued", reason="queued")
+            transaction.update(event, update)
+
+        stage(self._db.transaction(max_attempts=5))
+
+    def recover_fanout(self, now, limit):
+        """Resume interrupted staging even if the risk transition has passed."""
+        try:
+            snapshots = (
+                self._db.collection(EVENTS)
+                .where(filter=FieldFilter("fanoutDueAt", "<=", now))
+                .order_by("fanoutDueAt")
+                .limit(limit)
+                .get(timeout=10)
+            )
+        except Exception as exc:
+            logger.warning("dispatch_fanout_queue_unavailable", extra={"errorType": type(exc).__name__})
+            return 0, 1
+
+        recovered = failed = 0
+        for snapshot in snapshots:
+            if self._lease is not None:
+                self._lease.check()
+            try:
+                # Postpone failed events so they cannot monopolize the next page.
+                snapshot.reference.update(
+                    {"fanoutDueAt": now + RETRY_DELAY},
+                    option=self._db.write_option(last_update_time=snapshot.update_time),
+                    timeout=5,
+                )
+            except FailedPrecondition:
+                continue
+            except Exception as exc:
+                failed += 1
+                self._log_fanout_failure(snapshot.id, exc)
+                continue
+            try:
+                self._stage_fanout(snapshot.reference, None, now)
+                recovered += 1
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                failed += 1
+                self._log_fanout_failure(snapshot.id, exc)
+        return recovered, failed
+
+    @staticmethod
+    def _log_fanout_failure(event_id, error):
+        logger.warning("dispatch_fanout_deferred", extra={
+            "eventId": event_id, "errorType": type(error).__name__,
+        })
 
     def dispatch_statuses(self, ids):
         if not ids:
@@ -109,7 +225,6 @@ class FirestoreDeliveries:
     def _update(self, transaction, ref, row, change):
         event = self._event(row["eventId"])
         parent = event.get(transaction=transaction, timeout=5).to_dict()
-        state = change["state"]
         retry_at = change.get("retryAt", row.get("retryAt"))
         summary = summary_change(parent, row["state"], change)
         transaction.update(
@@ -125,16 +240,6 @@ class FirestoreDeliveries:
             },
         )
         transaction.update(event, summary)
-        if state == "suppressed" and not any(
-            count for name, count in summary["deliveryStates"].items()
-            if name != "suppressed"
-        ):
-            # All registration paths were suppressed. Keep the original
-            # decision in the admin audit, and remove the now-stale inbox item.
-            transaction.delete(
-                self._db.collection("userAlerts").document(row["uid"])
-                .collection("items").document(row["eventId"])
-            )
         return {**row, **change}
 
     def claim_delivery(self, key, now):
@@ -187,7 +292,8 @@ class FirestoreDeliveries:
         if not isinstance(token, str) or not token or registration_id(token) != key:
             return None
         registration = Registration(
-            row["uid"], token, row["authTime"], row["generation"]
+            row["uid"], token, row["authTime"], row["generation"],
+            risk_sync=doc.get("riskSync") is True,
         )
         # Reuse the existing owner, generation and Module 9 cutoff checks.
         return registration if self._registrations.is_current(registration) else None

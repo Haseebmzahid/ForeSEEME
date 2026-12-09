@@ -67,20 +67,7 @@ foreach ($name in 'FIREBASE_PROJECT_ID','GOOGLE_CLOUD_PROJECT','GCLOUD_PROJECT',
         throw "$name conflicts with the ForeSeeMe project."
     }
 }
-# The Firebase root normally returns 404 with a Date header. Windows
-# PowerShell 5.1 exposes that response through the exception.
-try {
-    $dateResponse = Invoke-WebRequest -Uri 'https://firebase.googleapis.com/' -TimeoutSec 10 -UseBasicParsing
-} catch {
-    $dateResponse = $_.Exception.Response
-    if (-not $dateResponse) { throw }
-}
-$dateHeader = $dateResponse.Headers['Date'] -join ','
-if (-not $dateHeader) { throw 'Firebase did not provide a clock reference.' }
-$remote = [DateTimeOffset]::Parse($dateHeader, [Globalization.CultureInfo]::InvariantCulture)
-if ([Math]::Abs(([DateTimeOffset]::UtcNow - $remote).TotalSeconds) -gt 30) {
-    throw 'Synchronize the Windows clock before starting the USB evaluation.'
-}
+Assert-AdminEvaluationClock
 
 Push-Location (Join-Path $projectRoot 'backend')
 try {
