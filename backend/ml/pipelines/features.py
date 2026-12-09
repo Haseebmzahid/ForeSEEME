@@ -1,3 +1,4 @@
+# Shared feature transforms convert weekly city observations into columns used by training and inference.
 """Feature engineering (Sprint 2, Prompt 8).
 
 Derives temporal, lagged, and seasonal features from the weekly base table
@@ -166,6 +167,7 @@ def add_city_onehot(df: pd.DataFrame, vocab: list[str]) -> list[str]:
 # --- Orchestration ---------------------------------------------------------
 
 
+# Keep this transformation shared by offline preparation, single-request inference and scheduled inference so they use the same feature definitions.
 def engineer_features(
     base: pd.DataFrame,
     config: dict[str, Any],

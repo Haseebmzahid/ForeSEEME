@@ -1,3 +1,4 @@
+// Central route table and redirects for authentication, onboarding and the signed-in feature shells.
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -94,6 +95,7 @@ class _RouterRefreshNotifier extends ChangeNotifier {
   void refresh() => notifyListeners();
 }
 
+// Read the current onboarding and access state when resolving routes. The refresh notifier prompts GoRouter to reevaluate as that state changes.
 final appRouterProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = _RouterRefreshNotifier();
 
@@ -124,6 +126,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       }.contains(location)) {
         return null;
       }
+      // Emergency routes are resolved above before the signed-in onboarding checks begin.
       final authState = ref.read(authStateProvider);
       const verificationPath = '/verify-email';
 

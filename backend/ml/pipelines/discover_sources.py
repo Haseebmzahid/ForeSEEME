@@ -453,6 +453,7 @@ def probe_city_source(
         )
 
 
+# Run availability probes over the configured training sources and cities to document usable coverage before collection.
 def discover_all(
     get: HttpGet | None = None,
     cities_path: Path = CITIES_PATH,

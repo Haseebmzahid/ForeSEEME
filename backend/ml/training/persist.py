@@ -37,8 +37,10 @@ Run (from ``backend/``)::
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import yaml
@@ -307,9 +309,9 @@ def render_model_card(metrics: dict[str, Any], cfg: dict[str, Any]) -> str:
                  f"{t['f1_macro']:.3f}/{t['f1_weighted']:.3f} | {auc} | "
                  f"{t['brier_multiclass']:.3f} | {ece:.3f} | {lift:.2f} |")
     L.append("")
-    L.append("- **Calibration:** reliability + Brier + ECE assessed per disease; "
-             "where ECE was poor it was improved with a temporal sigmoid "
-             "calibrator (details in `evaluation.json` / evaluation report).")
+    L.append("- **Calibration:** reliability, Brier and ECE are assessed per disease. "
+             "Any legacy sigmoid comparison in `evaluation.json` is diagnostic. "
+             "This bundle serves the original estimator.")
     L.append("- **Robustness:** graceful degradation under Gaussian input noise "
              "(stays above chance) — not collapse.")
     L.append("- **Seasonality validation (decisive):** High-risk weeks concentrate "
@@ -368,14 +370,31 @@ def render_model_card(metrics: dict[str, Any], cfg: dict[str, Any]) -> str:
     return "\n".join(L) + "\n"
 
 
+def atomic_joblib(bundle: dict[str, Any], destination: Path, *, compress: int = 0) -> None:
+    """Publish a fully written bundle without replacing an existing file."""
+    temporary = NamedTemporaryFile(dir=destination.parent, prefix=f".{destination.name}.", delete=False)
+    path = Path(temporary.name)
+    try:
+        with temporary:
+            dump(bundle, temporary, compress=compress)
+        os.link(path, destination)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 # --- Orchestration ----------------------------------------------------------
 
 
+# Package the evaluated candidate and its provenance as a versioned bundle for the inference service and scheduled job.
 def promote(cfg: dict[str, Any] | None = None) -> dict[str, Path]:
     cfg = cfg or T.load_model_config()
     version = cfg["release"]["version"]
     if not is_semver(version):
         raise ValueError(f"release.version {version!r} is not valid semver")
+
+    model_path = paths.ARTIFACTS_DIR / f"model_{version}.joblib"
+    if model_path.exists():
+        raise FileExistsError(f"Promoted artifact is immutable: {model_path}")
 
     candidate_path = paths.ARTIFACTS_DIR / "candidate_model.joblib"
     candidate = load_candidate(candidate_path)
@@ -394,8 +413,7 @@ def promote(cfg: dict[str, Any] | None = None) -> dict[str, Path]:
     metrics = build_metrics(cfg, candidate, evaluation, repro)
 
     paths.ensure_dir(paths.ARTIFACTS_DIR)
-    model_path = paths.ARTIFACTS_DIR / f"model_{version}.joblib"
-    dump(bundle, model_path)
+    atomic_joblib(bundle, model_path)
 
     metrics_path = paths.ARTIFACTS_DIR / "metrics.json"
     metrics_path.write_text(

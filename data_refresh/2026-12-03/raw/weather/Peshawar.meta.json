@@ -1,0 +1,43 @@
+{
+  "city": "Peshawar",
+  "clipped_to_coverage": false,
+  "effective_window": {
+    "end": "2026-12-03",
+    "start": "2026-06-29"
+  },
+  "missing_variables": [],
+  "note": "Raw, unaggregated Open-Meteo response. Hourly humidity (relative_humidity_2m) is aggregated to a daily mean in the cleaning phase, not here.",
+  "pipeline_version": "m5.5",
+  "quality_report_path": "D:\\FYP ForeSeeMe\\fyp_foreseeme\\data_refresh\\2026-12-03\\reports\\quality_open_meteo_weather.json",
+  "raw_file": "raw/weather/Peshawar.json",
+  "requested_window": {
+    "end": "2026-12-03",
+    "start": "2026-06-29"
+  },
+  "sha256": "780fa6b8cb712013c54a2f8f3887b20b1e6710c4a041b74aefaba8048c79aa8d",
+  "source": "open_meteo_weather",
+  "structural_issues": [],
+  "variables": [
+    {
+      "api_param": "temperature_2m_mean",
+      "granularity": "daily",
+      "name": "temperature",
+      "present": true,
+      "units": "\u00b0C"
+    },
+    {
+      "api_param": "relative_humidity_2m",
+      "granularity": "hourly",
+      "name": "humidity",
+      "present": true,
+      "units": "%"
+    },
+    {
+      "api_param": "precipitation_sum",
+      "granularity": "daily",
+      "name": "precipitation",
+      "present": true,
+      "units": "mm"
+    }
+  ]
+}

@@ -8,6 +8,7 @@ import 'package:fyp_foreseeme/features/health_profile/domain/repositories/health
 /// Firestore-backed implementation of [HealthProfileRepository].
 ///
 /// Document path: `users/{uid}/profile/{uid}`.
+// Read and write health profile data through Firestore under the signed-in user's account.
 class FirestoreHealthProfileRepository implements HealthProfileRepository {
   final FirebaseFirestore _firestore;
 

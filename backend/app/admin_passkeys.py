@@ -67,6 +67,7 @@ def _read(ref, tx=None):
     return ref.get(transaction=tx, timeout=5).to_dict()
 
 
+# Keep WebAuthn challenge and credential state in Firestore so admin elevation can verify a fresh, session-bound ceremony.
 class Passkeys:
     def __init__(self, db, primary, config, event, session_key):
         self.db = db

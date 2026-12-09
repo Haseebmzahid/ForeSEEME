@@ -111,6 +111,7 @@ String _formatDisplay(String hhmm) {
 // now unrendered (but intact and still tested); whether to retire it is a
 // separate call.
 
+// Compose the home view from published risk and other feature providers so their data-fetching and state policies remain in those providers.
 class DashboardScreen extends ConsumerWidget {
   const DashboardScreen({super.key});
 

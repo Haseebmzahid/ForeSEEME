@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../domain/repositories/disclaimer_repository.dart';
 
+// Persist the signed-in user's acceptance and expose the evidence consumed by the onboarding route guard.
 class FirestoreDisclaimerRepository implements DisclaimerRepository {
   FirestoreDisclaimerRepository({FirebaseFirestore? firestore})
     : _firestore = firestore ?? FirebaseFirestore.instance {

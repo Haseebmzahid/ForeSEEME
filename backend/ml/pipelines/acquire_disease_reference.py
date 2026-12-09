@@ -281,6 +281,7 @@ def _reference_document() -> dict[str, Any]:
 # ===========================================================================
 
 
+# The evaluation stage uses these literature seasonality windows as a qualitative reference for timing.
 def load_disease_reference() -> dict[str, Any]:
     """Return the validation-only reference document.
 

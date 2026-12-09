@@ -1,3 +1,4 @@
+// Flutter bootstrap and application-wide wiring for Firebase, Riverpod, routing and notification entry points.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -24,6 +25,7 @@ import 'features/medication/presentation/services/medication_notification_action
 import 'features/resources/presentation/nearby_hospitals_providers.dart';
 import 'firebase_options.dart';
 
+// Initialize the platform services before creating the Riverpod scope. The application state then wires notification entry points to routing.
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 

@@ -45,6 +45,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from joblib import load  # noqa: E402
+from sklearn.base import clone  # noqa: E402
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve  # noqa: E402
 from sklearn.inspection import permutation_importance  # noqa: E402
 from sklearn.metrics import (  # noqa: E402
@@ -209,17 +210,12 @@ def calibrate_if_poor(
     bundle: dict[str, Any], disease: str, cfg: dict[str, Any],
     X_test: pd.DataFrame, y_test: np.ndarray, ece_before: float,
 ) -> dict[str, Any] | None:
-    """If top-class ECE is poor, fit a temporal calibrator on TRAIN and compare.
+    """Run the legacy diagnostic when training OOF error warrants it.
 
-    The calibrator is a fresh CalibratedClassifierCV over the SAME best
-    hyperparameters, fit on train with an internal TimeSeriesSplit (no test
-    leakage), then assessed on test. Returns before/after numbers, or ``None`` if
-    calibration was not warranted.
+    The frozen test only measures the resulting comparison. The reliability
+    workflow separately selects and persists any serving calibration.
     """
     cal_cfg = cfg["test_evaluation"]["calibration"]
-    if ece_before <= float(cal_cfg["ece_threshold"]):
-        return None
-
     train_cfg = cfg
     feature_names = bundle["feature_names"]
     train_df = T.time_sort(T.load_train())
@@ -230,16 +226,28 @@ def calibrate_if_poor(
     base = T.build_estimator(train_cfg).set_params(
         **{f"rf__{k}": v for k, v in bundle["best_params"][disease].items()}
     )
-    calibrated = CalibratedClassifierCV(
-        base, method=cal_cfg["method"],
-        cv=TimeSeriesSplit(n_splits=int(cal_cfg["cv_splits"])),
+    cv = T.week_splits(train_df, TimeSeriesSplit(n_splits=int(cal_cfg["cv_splits"])))
+    predictions, probabilities, labels = [], [], []
+    hard = train_df[f"{disease}_{cfg['test_evaluation']['test_target_label']}"].to_numpy()
+    for fit, val in cv:
+        fold = clone(base).fit(X_train.iloc[fit], y_train.iloc[fit])
+        predictions.extend(fold.predict(X_train.iloc[val]))
+        probabilities.extend(fold.predict_proba(X_train.iloc[val]).max(axis=1))
+        labels.extend(hard[val])
+    train_ece = expected_calibration_error(
+        np.asarray(labels), np.asarray(predictions), np.asarray(probabilities), int(cal_cfg["bins"]),
     )
+    if train_ece <= float(cal_cfg["ece_threshold"]):
+        return None
+    calibrated = CalibratedClassifierCV(base, method=cal_cfg["method"], cv=cv)
     calibrated.fit(X_train, y_train)
     proba = T._remap_proba(calibrated.predict_proba(X_test), calibrated.classes_, CLASSES)
     pred = calibrated.predict(X_test)
     after = calibration_assessment(y_test, pred, proba, int(cal_cfg["bins"]))
     return {
         "method": cal_cfg["method"],
+        "threshold_source": "training_oof",
+        "train_ece": train_ece,
         "ece_before": ece_before,
         "ece_after": after["ece_top_class"],
         "brier_after": after["brier_multiclass"],
@@ -492,6 +500,7 @@ def evaluate_disease(
                        lab_season, mod_season)
 
 
+# Open the separate held-out split here, after model selection, and reuse the candidate's feature order for each disease.
 def run_evaluation(cfg: dict[str, Any] | None = None) -> list[DiseaseEval]:
     cfg = cfg or T.load_model_config()
     bundle = load_bundle()
@@ -627,8 +636,7 @@ def render_report(evals: list[DiseaseEval], cfg: dict[str, Any]) -> str:
     for ev in evals:
         c = ev.calibration
         if ev.recalibration is None:
-            action = (f"already ≤ {te['calibration']['ece_threshold']} — no "
-                      "recalibration needed")
+            action = "no sigmoid diagnostic triggered by training OOF error"
         else:
             r = ev.recalibration
             verdict = "improved" if r["improved"] else "no improvement"

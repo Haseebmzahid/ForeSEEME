@@ -23,6 +23,7 @@ import 'notification_identity.dart';
 /// today's specific pending/complete state, so scheduling them indefinitely
 /// in advance would go stale; they're refreshed the same way, cheaply, from
 /// every trigger point (app open, check-in, medication edit).
+// Turn medication and adherence state into reminder or coaching notification requests for the scheduler.
 class MedicationNotificationOrchestrator {
   final NotificationScheduler scheduler;
   final MedicationCoachingService coaching;

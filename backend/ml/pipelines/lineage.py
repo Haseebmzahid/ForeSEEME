@@ -79,6 +79,7 @@ def _relpath(path: Path, data_dir: Path) -> str:
         return str(path).replace("\\", "/")
 
 
+# Describe an already-written dataset using its input references, checksum, dimensions and downstream consumer.
 def build_record(
     *,
     dataset: str,

@@ -87,7 +87,8 @@ def _settings(path: str | None) -> Settings:
                     model_artifact_path=path)
 
 
-def test_missing_artifact_falls_back_to_stub(tmp_path, prediction_client) -> None:
+def test_missing_artifact_falls_back_to_stub(tmp_path, prediction_client, monkeypatch) -> None:
+    monkeypatch.setattr(predict, "ARTIFACTS_DIR", tmp_path)
     settings = _settings(str(tmp_path / "does_not_exist.joblib"))
     model, loaded, version = predict.load_risk_model(settings)
     assert loaded is False and version == "stub-0.0.0"
@@ -102,7 +103,8 @@ def test_missing_artifact_falls_back_to_stub(tmp_path, prediction_client) -> Non
     assert body["modelVersion"] == "stub-0.0.0"
 
 
-def test_corrupt_artifact_falls_back_to_stub(tmp_path) -> None:
+def test_corrupt_artifact_falls_back_to_stub(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(predict, "ARTIFACTS_DIR", tmp_path)
     bad = tmp_path / "model_9.9.9.joblib"
     bad.write_bytes(b"this is not a joblib artifact")
     model, loaded, version = predict.load_risk_model(_settings(str(bad)))

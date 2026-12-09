@@ -197,6 +197,7 @@ def _month_column(df: pd.DataFrame) -> np.ndarray:
     )
 
 
+# Build environmental suitability targets for each disease from weekly features. The score, hard band and sampled class support separate QA and training uses.
 def build_labels(
     features: pd.DataFrame, config: dict[str, Any]
 ) -> tuple[pd.DataFrame, dict[str, dict[str, dict[str, int]]]]:

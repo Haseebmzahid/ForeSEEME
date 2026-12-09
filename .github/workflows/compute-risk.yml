@@ -37,6 +37,7 @@ jobs:
       RISK_WEATHER_MAX_TRAILING_GAP_DAYS: '0'
       RISK_AQI_MAX_TRAILING_GAP_DAYS: '0'
       LOG_LEVEL: INFO
+      MODEL_ARTIFACT_PATH: ${{ vars.COMPUTE_RISK_MODEL_ARTIFACT_PATH }}
 
     steps:
       - name: Check out repository

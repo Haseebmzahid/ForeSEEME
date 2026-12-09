@@ -1,3 +1,4 @@
+// Riverpod assembles the inbox from remote alerts, local reminders and dose history.
 import 'dart:async';
 import 'dart:convert';
 
@@ -67,6 +68,7 @@ class NotificationInbox {
   final Object? error;
 }
 
+// Combine published alerts and device-side medication reminders for the signed-in user's inbox.
 final notificationInboxProvider = Provider.autoDispose((ref) {
   final uid = ref.watch(inboxUidProvider);
   if (uid == null) {

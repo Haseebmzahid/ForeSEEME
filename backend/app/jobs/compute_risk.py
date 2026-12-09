@@ -1,3 +1,4 @@
+# Scheduled inference publishes city risk, independent disease estimates and supporting evidence to Firestore.
 """Batch inference & Firestore write job (Sprint 2, Prompt 15).
 
 The scheduled job that closes the pipeline **model → Firestore → app**. For each
@@ -39,15 +40,17 @@ from typing import Any, Protocol
 
 import pandas as pd
 
+from app.config import get_settings
 from app.explain import AttributionSet, compute_attributions
 from app.disease_estimates import independent_estimates
 from app.feature_builder import engineer_serving_features
 from app.jobs import observability
+from app.models.probability import predict_probabilities
 from app.predict import (
     classify_dominant,
     display_disease,
-    load_bundle,
-    resolve_artifact_path,
+    log_prediction,
+    ModelRecovery,
     resolve_low_confidence_threshold,
 )
 from app.schemas import RiskEstimateResponse
@@ -97,6 +100,7 @@ class CityOutcome:
     doc_id: str | None = None
     risk_level: str | None = None
     disease: str | None = None
+    model_version: str | None = None
 
 
 @dataclass
@@ -119,6 +123,7 @@ def load_cities() -> list[dict[str, Any]]:
 # --- Core: one city's estimate ----------------------------------------------
 
 
+# Turn a city history into recent-week predictions with the frozen bundle, then collect the additional detail written to Firestore.
 def estimate_for_city_full(
     bundle: dict[str, Any],
     city_name: str,
@@ -146,7 +151,9 @@ def estimate_for_city_full(
     feature_names = bundle["feature_names"]
     engineered = engineer_serving_features(base, feature_names).sort_values(KEY)
     latest_features = engineered.iloc[[-1]][feature_names].astype(float)
-    disease, risk_level, confidence = classify_dominant(bundle, latest_features)
+    outputs = {disease: predict_probabilities(bundle["models"][disease], latest_features)
+               for disease in bundle["diseases"]}
+    disease, risk_level, confidence = classify_dominant(bundle, latest_features, outputs=outputs)
     confidence = round(confidence, 4)
 
     response = RiskEstimateResponse(
@@ -161,11 +168,36 @@ def estimate_for_city_full(
         model_version=bundle["model_version"],
         low_confidence=confidence < resolve_low_confidence_threshold(bundle),
     )
-    attributions = compute_attributions(bundle, disease, latest_features)
+    attributions = compute_attributions(bundle, disease, latest_features, prediction=outputs[disease])
     return CityEstimate(
         response=response, attributions=attributions,
-        disease_estimates=independent_estimates(bundle, latest_features, generated_at),
+        disease_estimates=independent_estimates(
+            bundle, latest_features, generated_at, outputs=outputs, attributions=attributions,
+        ),
     )
+
+
+class NoTrainedRiskEstimate(RuntimeError):
+    """Exhausted the trained tiers for a scheduled publication."""
+
+
+def estimate_with_recovery(
+    source: dict[str, Any] | ModelRecovery,
+    city_name: str,
+    base: pd.DataFrame,
+    generated_at: datetime,
+) -> CityEstimate | None:
+    if isinstance(source, dict):
+        return estimate_for_city_full(source, city_name, base, generated_at)
+    for tier, estimate in source.attempts(
+        lambda bundle: estimate_for_city_full(bundle, city_name, base, generated_at)
+    ):
+        if estimate is not None:
+            log_prediction(tier, estimate.response)
+        return estimate
+    # Firestore risk estimates feed dispatch. A heuristic alert in place of
+    # disease suitability would change the job's publication semantics.
+    raise NoTrainedRiskEstimate(city_name)
 
 
 def estimate_for_city(
@@ -224,12 +256,12 @@ def run(
     provider: WeeklyBaseProvider,
     repository: RiskRepository,
     *,
-    bundle: dict[str, Any] | None = None,
+    bundle: dict[str, Any] | ModelRecovery | None = None,
     cities: list[dict[str, Any]] | None = None,
     generated_at: datetime | None = None,
 ) -> list[CityOutcome]:
     """Compute and upsert one risk document per city; never abort on one city."""
-    bundle = bundle or load_bundle(resolve_artifact_path())
+    bundle = bundle if bundle is not None else ModelRecovery(get_settings())
     cities = cities or load_cities()
     generated_at = generated_at or datetime.now(timezone.utc)
 
@@ -251,7 +283,12 @@ def run(
             outcomes.append(CityOutcome(name, "skipped_no_data"))
             continue
 
-        estimate = estimate_for_city_full(bundle, name, base, generated_at)
+        try:
+            estimate = estimate_with_recovery(bundle, name, base, generated_at)
+        except NoTrainedRiskEstimate:
+            logger.error("city_model_unavailable", extra={"city": name})
+            outcomes.append(CityOutcome(name, "error"))
+            continue
         if estimate is None:
             logger.warning("city_skipped_insufficient", extra={"city": name})
             outcomes.append(CityOutcome(name, "skipped_insufficient"))
@@ -266,7 +303,7 @@ def run(
                    "riskLevel": body["riskLevel"], "disease": body["disease"]},
         )
         outcomes.append(CityOutcome(name, "written", doc_id,
-                                    body["riskLevel"], body["disease"]))
+                                    body["riskLevel"], body["disease"], body["modelVersion"]))
     return outcomes
 
 
@@ -275,7 +312,7 @@ def backfill(
     repository: RiskRepository,
     *,
     weeks: int = 6,
-    bundle: dict[str, Any] | None = None,
+    bundle: dict[str, Any] | ModelRecovery | None = None,
     cities: list[dict[str, Any]] | None = None,
 ) -> list[CityOutcome]:
     """Backfill the last ``weeks`` **weekly** ``riskEstimates`` per city.
@@ -291,7 +328,7 @@ def backfill(
     Monday of the ISO week). One city's/week's missing data is skipped + logged;
     the rest still write.
     """
-    bundle = bundle or load_bundle(resolve_artifact_path())
+    bundle = bundle if bundle is not None else ModelRecovery(get_settings())
     cities = cities or load_cities()
 
     outcomes: list[CityOutcome] = []
@@ -323,7 +360,12 @@ def backfill(
                 | ((ordered["iso_year"] == iso_year) & (ordered["week_of_year"] <= woy))
             ]
             generated_at = _iso_week_start(iso_year, woy)
-            estimate = estimate_for_city_full(bundle, name, cutoff, generated_at)
+            try:
+                estimate = estimate_with_recovery(bundle, name, cutoff, generated_at)
+            except NoTrainedRiskEstimate:
+                logger.error("city_model_unavailable", extra={"city": name})
+                outcomes.append(CityOutcome(name, "error"))
+                continue
             if estimate is None:
                 logger.info(
                     "week_skipped_insufficient",
@@ -341,7 +383,7 @@ def backfill(
                        "riskLevel": body["riskLevel"], "disease": body["disease"]},
             )
             outcomes.append(CityOutcome(name, "written", doc_id,
-                                        body["riskLevel"], body["disease"]))
+                                        body["riskLevel"], body["disease"], body["modelVersion"]))
     return outcomes
 
 
@@ -366,12 +408,13 @@ def classify_run(outcomes: list[CityOutcome], *, cities_count: int) -> str:
     return observability.STATUS_OK
 
 
+# Record run status and per-city outcomes so operations can detect incomplete publications even when some cities succeed.
 def run_and_report(
     provider: WeeklyBaseProvider,
     repository: RiskRepository,
     *,
     heartbeat: observability.HeartbeatSink,
-    bundle: dict[str, Any] | None = None,
+    bundle: dict[str, Any] | ModelRecovery | None = None,
     cities: list[dict[str, Any]] | None = None,
     generated_at: datetime | None = None,
 ) -> tuple[observability.RunReport, list[CityOutcome]]:
@@ -388,7 +431,7 @@ def run_and_report(
     started_at = datetime.now(timezone.utc)
     generated_at = generated_at or started_at
     try:
-        bundle = bundle or load_bundle(resolve_artifact_path())
+        bundle = bundle if bundle is not None else ModelRecovery(get_settings())
         outcomes = run(
             provider, repository, bundle=bundle, cities=cities,
             generated_at=generated_at,
@@ -402,10 +445,12 @@ def run_and_report(
         raise
 
     status = classify_run(outcomes, cities_count=len(cities))
+    served_versions = {o.model_version for o in outcomes if o.status == "written"}
     report = observability.RunReport(
         JOB_NAME, status, started_at, datetime.now(timezone.utc),
         counts=observability.count_by_status(outcomes),
-        model_version=bundle["model_version"] if status == observability.STATUS_OK else None,
+        model_version=next(iter(served_versions))
+        if status == observability.STATUS_OK and len(served_versions) == 1 else None,
     )
     observability.emit(report, sink=heartbeat, logger=logger)
     logger.info("run_evidence", extra={
@@ -413,7 +458,8 @@ def run_and_report(
         "finishedAt": report.finished_at.isoformat(), "generatedAt": generated_at.isoformat(),
         "status": report.status, "counts": report.counts,
         "heartbeatWritten": not (report.error or "").startswith("heartbeat_write_failed:"),
-        "cities": [{"city": o.city, "status": o.status, "doc_id": o.doc_id} for o in outcomes],
+        "cities": [{"city": o.city, "status": o.status, "doc_id": o.doc_id,
+                    "modelVersion": o.model_version} for o in outcomes],
     })
     return report, outcomes
 
@@ -445,6 +491,7 @@ def init_firestore_repository() -> FirestoreRiskRepository:
 # --- Real provider: recent Open-Meteo weather + AQI -> weekly base ----------
 
 
+# The scheduled serving path reuses acquisition and cleaning with a recent window and the configured data root.
 class OpenMeteoWeeklyBaseProvider:
     """Fetches a trailing window of recent weather/AQI and builds a weekly base.
 

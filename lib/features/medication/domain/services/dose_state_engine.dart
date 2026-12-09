@@ -30,6 +30,7 @@ class DoseStateResult {
   });
 }
 
+// Work out which dose actions the UI can offer from scheduled time, existing log and current time.
 class DoseStateEngine {
   static const Duration defaultActionLeadTime = Duration(minutes: 30);
   static const Duration defaultMissedGracePeriod = Duration(hours: 2);

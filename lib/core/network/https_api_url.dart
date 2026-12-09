@@ -1,3 +1,4 @@
+// Centralize HTTPS endpoint validation used by API clients before sending requests with session credentials.
 Uri? httpsApiUrl(String configured) {
   final uri = Uri.tryParse(configured);
   if (uri == null ||

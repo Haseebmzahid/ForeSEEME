@@ -37,7 +37,8 @@ def test_health_returns_ok(client) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert "modelVersion" in body
+    assert body["modelVersion"] == "stub-0.0.0"
+    assert body["modelLoaded"] is False
 
 
 def test_predict_valid_returns_contract_body(client) -> None:

@@ -18,6 +18,7 @@ import 'package:fyp_foreseeme/features/risk/presentation/risk_provider.dart';
 /// Firestore-backed since Sprint M8.3 (SDS FR8.3) — tests should override this
 /// with `StaticResourceRepository()` (or a fake) rather than relying on this
 /// default, now that it performs a real read.
+// Compose the article and emergency resources, then use the city's risk estimate to decide which topics to surface first.
 final resourceRepositoryProvider = Provider<ResourceRepository>((ref) {
   return const FirestoreResourceRepository();
 });

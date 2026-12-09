@@ -1,3 +1,4 @@
+# Validate the labeled modeling table before writing the chronological train and test partitions.
 """Dataset validation & temporal train/test freeze (Sprint 2, Prompt 10).
 
 ⛔ HARD GATE. Modeling must not begin unless every check here is green.
@@ -368,6 +369,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Freeze the chronological partitions and record the hashes that later training and evaluation reports use for traceability.
 def freeze(
     train: pd.DataFrame,
     test: pd.DataFrame,

@@ -7,7 +7,7 @@ confidence rationale — **all model-derived, never hand-authored or generated**
 
 Attribution method — exact additive tree-path decomposition
 -----------------------------------------------------------
-For a Random Forest, the predicted class probability is an exact, additive sum of
+For a forest, the predicted class probability is an exact, additive sum of
 a base value plus one contribution per feature along each tree's decision path
 (the *Saabas / treeinterpreter* local decomposition):
 
@@ -53,6 +53,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 from sklearn.pipeline import Pipeline
 
+from app.models.probability import TemperatureScaledClassifier, predict_probabilities, scale_probabilities
 from app.predict import resolve_low_confidence_threshold
 
 #: Identifier for the attribution method stored on each estimate. Documents the
@@ -151,7 +152,7 @@ def _leaf_path(tree: Any, x: np.ndarray) -> list[int]:
 
 
 def _forest_decomposition(
-    rf: Any, x: np.ndarray, n_features: int
+    rf: Any, x: np.ndarray, n_features: int, *, temperature: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Decompose the forest's probability for one sample.
 
@@ -165,6 +166,9 @@ def _forest_decomposition(
     base = np.zeros(n_classes)
     contributions = np.zeros((n_features, n_classes))
     votes = np.zeros(n_classes)
+    path_features = []
+    path_deltas = []
+    x = np.asarray(x, dtype=np.float32)  # sklearn tree traversal uses float32 inputs.
 
     for estimator in rf.estimators_:
         tree = estimator.tree_
@@ -176,11 +180,31 @@ def _forest_decomposition(
         nodes = _leaf_path(tree, x)
         base += node_proba[nodes[0]]  # root distribution = this tree's bias
         for parent, child in zip(nodes[:-1], nodes[1:]):
-            contributions[tree.feature[parent]] += node_proba[child] - node_proba[parent]
+            feature = tree.feature[parent]
+            delta = node_proba[child] - node_proba[parent]
+            contributions[feature] += delta
+            if temperature is not None:
+                path_features.append(feature)
+                path_deltas.append(delta)
         votes[int(np.argmax(node_proba[nodes[-1]]))] += 1  # this tree's hard vote
 
     n_trees = len(rf.estimators_)
-    return base / n_trees, contributions / n_trees, votes / n_trees
+    base /= n_trees
+    votes /= n_trees
+    if temperature is None:
+        return base, contributions / n_trees, votes
+
+    # Move each tree from root to leaf in fixed order. Every intermediate
+    # probability is a forest average of valid node distributions. The
+    # calibrated changes along this path telescope to the served probability.
+    calibrated_base = scale_probabilities(base, temperature)
+    contributions.fill(0)
+    if path_deltas:
+        path = base + np.cumsum(path_deltas, axis=0) / n_trees
+        calibrated_path = scale_probabilities(np.maximum(path, 0), temperature)
+        changes = np.diff(calibrated_path, axis=0, prepend=calibrated_base[None, :])
+        np.add.at(contributions, path_features, changes)
+    return calibrated_base, contributions, votes
 
 
 def _strength(margin: float, agreement: float, low_confidence: bool) -> str:
@@ -197,12 +221,14 @@ def _strength(margin: float, agreement: float, low_confidence: bool) -> str:
 # --- Public API -------------------------------------------------------------
 
 
+# Explain a selected class using the fitted forest's decision paths and return the evidence used in scheduled Firestore estimates.
 def compute_attributions(
     bundle: dict[str, Any],
     disease_key: str,
     features: pd.DataFrame,
     *,
     top_n: int = TOP_N_DEFAULT,
+    prediction: tuple[list[str], np.ndarray] | None = None,
 ) -> AttributionSet:
     """Genuine attributions + confidence rationale for one prediction.
 
@@ -211,18 +237,21 @@ def compute_attributions(
     ``confidence``); ``features`` is the single-row, model-ordered engineered
     feature frame (the same one classified). Deterministic for a fixed input.
     """
-    pipeline: Pipeline = bundle["models"][disease_key]
+    estimator = bundle["models"][disease_key]
+    pipeline: Pipeline = estimator
+    temperature = None
+    if isinstance(estimator, TemperatureScaledClassifier):
+        pipeline = estimator.estimator
+        temperature = estimator.temperature
     feature_names: list[str] = bundle["feature_names"]
     rf = pipeline.named_steps["rf"]
-    classes = list(rf.classes_)
-
-    proba = pipeline.predict_proba(features)[0]
+    classes, proba = prediction if prediction is not None else predict_probabilities(estimator, features)
     top_idx = int(np.argmax(proba))
     predicted_class = str(classes[top_idx])
     confidence = float(proba[top_idx])
 
     order = np.argsort(proba)[::-1]
-    runner_idx = int(order[1])
+    runner_idx = int(next(index for index in order if index != top_idx))
     runner_up_class = str(classes[runner_idx])
     runner_up_confidence = float(proba[runner_idx])
     margin = confidence - runner_up_confidence
@@ -233,7 +262,7 @@ def compute_attributions(
     imputed = pipeline.named_steps["impute"].transform(features)[0]
 
     base, contributions, votes = _forest_decomposition(
-        rf, transformed[0], len(feature_names)
+        rf, transformed[0], len(feature_names), temperature=temperature,
     )
     class_contrib = contributions[:, top_idx]
     base_value = float(base[top_idx])
@@ -251,7 +280,7 @@ def compute_attributions(
         for i in ranked
     ]
 
-    low_confidence = confidence < resolve_low_confidence_threshold(bundle)
+    low_confidence = round(confidence, 4) < resolve_low_confidence_threshold(bundle)
     rationale = ConfidenceRationale(
         confidence=round(confidence, 4),
         predicted_class=predicted_class,

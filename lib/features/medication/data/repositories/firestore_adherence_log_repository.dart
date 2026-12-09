@@ -16,6 +16,7 @@ enum ReminderDoseResult {
 }
 
 /// Firestore implementation of [AdherenceLogRepository].
+// Persist dose outcomes and expose history to the check-in and analytics providers. Notification actions use the reminder-specific write path.
 class FirestoreAdherenceLogRepository implements AdherenceLogRepository {
   final FirebaseFirestore _firestore;
 

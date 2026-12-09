@@ -159,3 +159,7 @@ backend/secure/
 # `static_resource_repository.dart` and read by `seed_resource_articles.py`.
 # Without this exception the seed script has no payload on a fresh clone.
 !backend/scripts/resource_articles.json
+
+# Frozen reliability experiment metrics contain no credentials.
+!backend/ml/reports/reliability_1.1.0_cv.json
+!backend/ml/reports/reliability_1.1.0_holdout.json

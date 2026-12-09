@@ -25,9 +25,8 @@ class Settings:
             real artifact is loaded). The real model reports its own version.
         log_level: Root log level name (e.g. ``"INFO"``, ``"DEBUG"``).
         model_artifact_path: Optional explicit path to ``model_<version>.joblib``.
-            When unset, the load path discovers the latest local artifact under
-            ``backend/ml/artifacts/``. Lets tests point at a missing/alternate
-            artifact to exercise graceful degradation.
+            The primary must be an accepted release. The stable bundled model
+            remains available for recovery.
     """
 
     model_version: str

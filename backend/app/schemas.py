@@ -49,7 +49,7 @@ class PredictRequest(BaseModel):
             ``weekOfYear`` to match the camelCase contract.
     """
 
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    model_config = ConfigDict(populate_by_name=True, extra="forbid", allow_inf_nan=False)
 
     city: str
     temperature: float

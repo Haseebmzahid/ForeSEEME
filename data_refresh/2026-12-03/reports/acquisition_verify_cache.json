@@ -1,0 +1,254 @@
+{
+  "outcomes": [
+    {
+      "city": "Islamabad",
+      "clipped": false,
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/weather/Islamabad.json",
+      "missing_variables": [],
+      "present_variables": [
+        "temperature",
+        "humidity",
+        "precipitation"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_weather",
+      "structural_issues": []
+    },
+    {
+      "city": "Rawalpindi",
+      "clipped": false,
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/weather/Rawalpindi.json",
+      "missing_variables": [],
+      "present_variables": [
+        "temperature",
+        "humidity",
+        "precipitation"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_weather",
+      "structural_issues": []
+    },
+    {
+      "city": "Lahore",
+      "clipped": false,
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/weather/Lahore.json",
+      "missing_variables": [],
+      "present_variables": [
+        "temperature",
+        "humidity",
+        "precipitation"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_weather",
+      "structural_issues": []
+    },
+    {
+      "city": "Karachi",
+      "clipped": false,
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/weather/Karachi.json",
+      "missing_variables": [],
+      "present_variables": [
+        "temperature",
+        "humidity",
+        "precipitation"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_weather",
+      "structural_issues": []
+    },
+    {
+      "city": "Peshawar",
+      "clipped": false,
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/weather/Peshawar.json",
+      "missing_variables": [],
+      "present_variables": [
+        "temperature",
+        "humidity",
+        "precipitation"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_weather",
+      "structural_issues": []
+    },
+    {
+      "city": "Islamabad",
+      "clipped": false,
+      "covered_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/aqi/Islamabad.json",
+      "missing_variables": [],
+      "partial_coverage": false,
+      "present_variables": [
+        "pm2_5",
+        "pm10",
+        "us_aqi"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_air_quality",
+      "structural_issues": []
+    },
+    {
+      "city": "Rawalpindi",
+      "clipped": false,
+      "covered_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/aqi/Rawalpindi.json",
+      "missing_variables": [],
+      "partial_coverage": false,
+      "present_variables": [
+        "pm2_5",
+        "pm10",
+        "us_aqi"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_air_quality",
+      "structural_issues": []
+    },
+    {
+      "city": "Lahore",
+      "clipped": false,
+      "covered_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/aqi/Lahore.json",
+      "missing_variables": [],
+      "partial_coverage": false,
+      "present_variables": [
+        "pm2_5",
+        "pm10",
+        "us_aqi"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_air_quality",
+      "structural_issues": []
+    },
+    {
+      "city": "Karachi",
+      "clipped": false,
+      "covered_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/aqi/Karachi.json",
+      "missing_variables": [],
+      "partial_coverage": false,
+      "present_variables": [
+        "pm2_5",
+        "pm10",
+        "us_aqi"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_air_quality",
+      "structural_issues": []
+    },
+    {
+      "city": "Peshawar",
+      "clipped": false,
+      "covered_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "effective_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "from_cache": true,
+      "key": "raw/aqi/Peshawar.json",
+      "missing_variables": [],
+      "partial_coverage": false,
+      "present_variables": [
+        "pm2_5",
+        "pm10",
+        "us_aqi"
+      ],
+      "requested_window": [
+        "2026-06-29",
+        "2026-12-03"
+      ],
+      "source": "open_meteo_air_quality",
+      "structural_issues": []
+    }
+  ],
+  "requests": [],
+  "window": {
+    "end": "2026-12-03",
+    "start": "2026-06-29"
+  }
+}

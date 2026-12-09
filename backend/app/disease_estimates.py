@@ -7,16 +7,19 @@ from typing import Any
 
 import numpy as np
 
-from app.explain import compute_attributions
+from app.explain import AttributionSet, compute_attributions
+from app.models.probability import predict_probabilities
 from app.predict import display_disease, resolve_low_confidence_threshold
 
 SUPPORTED_DISEASES = ("dengue", "smog", "influenza")
-LEVELS = {"Low", "Medium", "High"}
 logger = logging.getLogger(__name__)
 
 
+# Preserve one result per disease for the explorer alongside the dominant estimate consumed by the dashboard and dispatch job.
 def independent_estimates(
-    bundle: dict[str, Any], features: Any, generated_at: datetime,
+    bundle: dict[str, Any], features: Any, generated_at: datetime, *,
+    outputs: dict[str, tuple[list[str], np.ndarray]] | None = None,
+    attributions: AttributionSet | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate the same single feature row independently, with explicit failures.
 
@@ -33,16 +36,8 @@ def independent_estimates(
             "status": "unavailable",
         }
         try:
-            pipeline = bundle["models"][disease]
-            classes = [str(c) for c in pipeline.classes_]
-            probabilities = np.asarray(pipeline.predict_proba(features), dtype=float)
-            if (len(classes) != 3 or set(classes) != LEVELS
-                    or probabilities.shape != (1, 3)
-                    or not np.isfinite(probabilities).all()
-                    or (probabilities < 0).any() or (probabilities > 1).any()
-                    or not np.isclose(probabilities.sum(), 1, atol=1e-6, rtol=0)):
-                raise ValueError("Invalid independent class probabilities")
-            row = probabilities[0]
+            classes, row = (outputs[disease] if outputs is not None
+                            else predict_probabilities(bundle["models"][disease], features))
             index = int(np.argmax(row))
             # Parallel forest reductions vary at machine epsilon. Quantize the
             # additive payload so identical daily reruns remain byte-identical.
@@ -51,14 +46,16 @@ def independent_estimates(
                 status="available", riskLevel=classes[index],
                 confidence=confidence,
                 probabilities=dict(zip(classes, (round(float(v), 6) for v in row))),
-                lowConfidence=confidence < resolve_low_confidence_threshold(bundle),
+                lowConfidence=round(float(row[index]), 4) < resolve_low_confidence_threshold(bundle),
             )
         except Exception:
             logger.exception("independent_prediction_unavailable: %s", disease)
             results.append(entry)
             continue
         try:
-            attribution = compute_attributions(bundle, disease, features)
+            attribution = attributions
+            if attribution is None or attribution.disease != disease:
+                attribution = compute_attributions(bundle, disease, features, prediction=(classes, row))
             if (attribution.disease != disease
                     or attribution.model_version != entry["modelVersion"]
                     or attribution.predicted_class != entry["riskLevel"]

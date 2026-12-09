@@ -1,46 +1,28 @@
-"""Real-model serving load path (Sprint 2, Prompt 14).
+"""Serve an accepted environmental-suitability bundle with recovery.
 
-Loads the promoted ``model_<version>.joblib`` (Prompt 13) and serves it behind the
-**unchanged** Sprint 1 :class:`~app.models.risk_model.RiskModel` abstraction, so
-the API layer and the frozen contract are untouched.
-
-A request carries one city/week point but the model covers three disease
-families; ``/predict`` returns the **dominant** environmental risk (most severe
-level, ties broken by confidence) as the single contract ``disease`` / ``riskLevel``
-— matching the one-disease-per-(city, day) Firestore document the batch job writes
-(Prompt 15) and the awareness-dashboard intent.
-
-Graceful degradation (Sprint 1 behaviour preserved): if the artifact is missing or
-fails to load, :func:`load_risk_model` falls back to the deterministic
-:class:`StubRiskModel` and reports ``modelLoaded: false`` — the service stays up
-and contract-valid rather than 500-ing.
-
-Configuration (Sprint M6.1): the ``lowConfidence`` reliability threshold is a
-training-time value (``config/model.yaml: evaluation.low_confidence_threshold``)
-baked into the artifact as ``bundle["low_confidence_threshold"]``. Nothing here
-hardcodes that business value — :func:`resolve_low_confidence_threshold` is the
-single place that reads it, with a documented fallback for artifacts trained
-before this field existed. :mod:`app.explain` and :mod:`app.jobs.compute_risk`
-reuse the same resolver so training and every inference path agree by
-construction rather than by three separately-maintained copies.
-
-Artifact resolution (Sprint M6.2): "latest" is chosen by semver-aware numeric
-ordering, never filename string order, via the single shared
-:func:`ml.pipelines.paths.latest_model_artifact` — the same naming convention
-:func:`ml.training.persist.promote` writes. See :func:`resolve_artifact_path`.
+A request returns the dominant risk by severity, with ties resolved by the
+winning class probability. HTTP and scheduled inference share the probability
+contract. The startup health response describes the loaded tier and each
+prediction records its actual model version.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import joblib
 import numpy as np
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.utils.validation import check_is_fitted
 
-from app.feature_builder import build_request_features
+from app.feature_builder import build_request_features, request_to_base
+from app.models.probability import RISK_CLASSES, TemperatureScaledClassifier, predict_probabilities
 from app.models.risk_model import RiskModel, StubRiskModel
 from app.schemas import PredictRequest, RiskEstimateResponse
 from ml.pipelines import paths as ml_paths
@@ -65,6 +47,12 @@ _SEVERITY = {"Low": 0, "Medium": 1, "High": 2}
 
 #: Human-readable disease names for the contract ``disease`` field.
 _DISPLAY = {"dengue": "Dengue", "smog": "Smog", "influenza": "Influenza"}
+
+
+STABLE_FILENAME = "model_1.0.0.joblib"
+STABLE_VERSION = "rf-1.0.0"
+STABLE_SHA256 = "28bd55f49f5d490d8da7423e7fd8eb2214c0affd619d0dc35885038efc127e49"
+CANDIDATE_SCHEMA = 3
 
 
 def display_disease(disease_key: str) -> str:
@@ -104,8 +92,10 @@ def load_bundle(path: Path) -> dict[str, Any]:
     return joblib.load(path)
 
 
+# Compare each disease's top-probability class by severity first, then by the winning class probability.
 def classify_dominant(
-    bundle: dict[str, Any], features: Any
+    bundle: dict[str, Any], features: Any, *,
+    outputs: dict[str, tuple[list[str], np.ndarray]] | None = None,
 ) -> tuple[str, str, float]:
     """Return the dominant ``(disease_key, risk_level, confidence)`` for one feature row.
 
@@ -121,9 +111,8 @@ def classify_dominant(
     """
     best: tuple[tuple[int, float], str, str, float] | None = None
     for disease in bundle["diseases"]:
-        pipeline = bundle["models"][disease]
-        proba = pipeline.predict_proba(features)[0]
-        classes = list(pipeline.classes_)
+        classes, proba = (outputs[disease] if outputs is not None
+                          else predict_probabilities(bundle["models"][disease], features))
         idx = int(np.argmax(proba))
         level = str(classes[idx])
         confidence = float(proba[idx])
@@ -135,13 +124,12 @@ def classify_dominant(
 
 
 class RealRiskModel(RiskModel):
-    """Serves the trained per-disease Random Forest Pipelines behind the contract."""
+    """Serve trained per-disease estimators behind the frozen contract."""
 
     def __init__(self, bundle: dict[str, Any]) -> None:
         self._bundle = bundle
         self._version: str = bundle["model_version"]
         self._feature_names: list[str] = bundle["feature_names"]
-        self._diseases: list[str] = bundle["diseases"]
         self._low_confidence_threshold = resolve_low_confidence_threshold(bundle)
 
     @property
@@ -176,22 +164,124 @@ class RealRiskModel(RiskModel):
         )
 
 
-def load_risk_model(settings: Any) -> tuple[RiskModel, bool, str]:
-    """Return ``(model, model_loaded, active_version)``.
+def validate_bundle(bundle: dict[str, Any], *, candidate: bool = False) -> None:
+    """Check metadata, fitted input/output contracts, and a live serving probe."""
+    if not isinstance(bundle, dict):
+        raise ValueError("Expected a model bundle")
+    version = bundle.get("model_version")
+    names = bundle.get("feature_names")
+    diseases = bundle.get("diseases")
+    models = bundle.get("models")
+    if (not isinstance(version, str) or not version.strip() or version.startswith("stub")
+            or not isinstance(names, (list, tuple)) or not names
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+            or not isinstance(diseases, (list, tuple)) or len(diseases) != len(_DISPLAY)
+            or set(diseases) != set(_DISPLAY) or not isinstance(models, dict)
+            or set(models) != set(diseases)
+            or len(bundle.get("classes", ())) != len(RISK_CLASSES)
+            or set(bundle.get("classes", ())) != RISK_CLASSES
+            or not 0 <= resolve_low_confidence_threshold(bundle) <= 1):
+        raise ValueError("Invalid model bundle metadata")
+    if candidate and (bundle.get("schema_version") != CANDIDATE_SCHEMA
+                      or bundle.get("release_accepted") is not True
+                      or version == STABLE_VERSION or "low_confidence_threshold" not in bundle):
+        raise ValueError("Candidate requires a distinct version and release acceptance")
 
-    Tries the real artifact; on any failure (missing or corrupt) falls back to the
-    Sprint 1 stub so the service degrades gracefully instead of failing to start.
-    """
-    explicit = getattr(settings, "model_artifact_path", None)
-    path = resolve_artifact_path(explicit)
-    if path is None or not path.exists():
-        logger.warning("model artifact not found (path=%s); serving stub", path)
-        return StubRiskModel(settings.model_version), False, settings.model_version
-    try:
-        model = RealRiskModel(load_bundle(path))
-        logger.info("real model loaded", extra={"path": str(path),
-                                                 "modelVersion": model.model_version})
-        return model, True, model.model_version
-    except Exception as exc:  # corrupt artifact, version mismatch, etc.
-        logger.error("failed to load model artifact %s; serving stub: %s", path, exc)
-        return StubRiskModel(settings.model_version), False, settings.model_version
+    request = PredictRequest(
+        city="Lahore", temperature=25, humidity=60, rainfall=5, aqi=100, week_of_year=26,
+    )
+    if candidate:
+        from app.feature_builder import _city_vocab, _feature_config
+        from ml.pipelines.features import engineer_features
+
+        produced, _ = engineer_features(request_to_base(request), _feature_config(), list(_city_vocab()))
+        if any(name not in produced.columns or name in {"city", "iso_year", "week_of_year"}
+               for name in names):
+            raise ValueError("Candidate references unsupported serving features")
+    probe = build_request_features(request, list(names))
+    for disease in diseases:
+        estimator = models[disease]
+        pipeline = estimator.estimator if isinstance(estimator, TemperatureScaledClassifier) else estimator
+        check_is_fitted(pipeline)
+        forest_types = (RandomForestClassifier, ExtraTreesClassifier) if candidate else (RandomForestClassifier,)
+        if (not isinstance(pipeline, Pipeline)
+                or not isinstance(pipeline.named_steps.get("rf"), forest_types)
+                or list(getattr(pipeline, "feature_names_in_", ())) != list(names)):
+            raise ValueError(f"Incompatible serving pipeline for {disease}")
+        predict_probabilities(estimator, probe)
+        if candidate:
+            from app.explain import compute_attributions
+
+            compute_attributions(bundle, disease, probe)
+
+
+class ModelRecovery:
+    """Use a complete per-request tier and record the version that produced it."""
+
+    def __init__(self, settings: Any) -> None:
+        self.stub = StubRiskModel(settings.model_version)
+        self.bundles: list[tuple[str, dict[str, Any]]] = []
+        stable = ARTIFACTS_DIR / STABLE_FILENAME
+        primary = settings.model_artifact_path
+        if primary and Path(primary).resolve() != stable.resolve():
+            self._load("primary", Path(primary))
+        self._load("fallback", stable)
+
+    def _load(self, tier: str, path: Path) -> None:
+        try:
+            if tier == "fallback":
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                    if digest != STABLE_SHA256:
+                        raise ValueError("Stable model checksum mismatch")
+                    handle.seek(0)
+                    bundle = joblib.load(handle)
+            else:
+                bundle = load_bundle(path)
+            validate_bundle(bundle, candidate=tier == "primary")
+            if tier == "fallback" and bundle["model_version"] != STABLE_VERSION:
+                raise ValueError("Unexpected stable model version")
+        except Exception:
+            logger.warning("risk_model_load_failed", exc_info=True,
+                           extra={"modelTier": tier, "path": str(path)})
+            return
+        self.bundles.append((tier, bundle))
+
+    def attempts(self, operation: Callable[[dict[str, Any]], Any]) -> Iterator[tuple[str, Any]]:
+        for tier, bundle in self.bundles:
+            try:
+                result = operation(bundle)
+            except Exception:
+                logger.warning("risk_model_inference_failed", exc_info=True, extra={
+                    "modelTier": tier, "modelVersion": bundle["model_version"],
+                })
+                continue
+            yield tier, result
+
+
+def log_prediction(tier: str, response: RiskEstimateResponse) -> None:
+    logger.info("risk_prediction_served", extra={
+        "modelTier": tier, "modelVersion": response.model_version,
+    })
+
+
+class RecoveringRiskModel(RiskModel):
+    def __init__(self, recovery: ModelRecovery) -> None:
+        self.recovery = recovery
+
+    def predict(self, request: PredictRequest) -> RiskEstimateResponse:
+        for tier, result in self.recovery.attempts(lambda bundle: RealRiskModel(bundle).predict(request)):
+            log_prediction(tier, result)
+            return result
+        result = self.recovery.stub.predict(request)
+        log_prediction("stub", result)
+        return result
+
+
+def load_risk_model(settings: Any) -> tuple[RiskModel, bool, str]:
+    """Return the recovering model and the startup state for /health."""
+    recovery = ModelRecovery(settings)
+    if not recovery.bundles:
+        return RecoveringRiskModel(recovery), False, recovery.stub.model_version
+    return RecoveringRiskModel(recovery), True, recovery.bundles[0][1]["model_version"]

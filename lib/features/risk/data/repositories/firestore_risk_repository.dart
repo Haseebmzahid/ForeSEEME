@@ -7,6 +7,7 @@ import '../../domain/repositories/risk_repository.dart';
 ///
 /// Reads (never writes) the top-level `riskEstimates` collection; the collection
 /// is populated exclusively by the scheduled backend job (ADR-001 / ADR-002).
+// Read the batch job's published city estimates for the dashboard, map and historical views.
 class FirestoreRiskRepository implements RiskRepository {
   final FirebaseFirestore _firestore;
 

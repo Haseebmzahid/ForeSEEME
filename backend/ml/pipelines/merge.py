@@ -126,6 +126,7 @@ def aggregate_weekly_aqi(daily: pd.DataFrame) -> pd.DataFrame:
 # --- Merge -----------------------------------------------------------------
 
 
+# Join the weekly weather and AQI aggregates on canonical city and ISO week. This table is the Module 5 handoff to the modeling stages.
 def merge_sources(
     weather_weekly: pd.DataFrame, aqi_weekly: pd.DataFrame
 ) -> pd.DataFrame:

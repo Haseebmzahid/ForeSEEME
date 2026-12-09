@@ -33,6 +33,7 @@ def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
     return max(low, min(high, value))
 
 
+# The HTTP app depends on this interface so it can serve the promoted bundle or expose its deterministic fallback.
 class RiskModel(ABC):
     """Abstract risk model: maps a :class:`PredictRequest` to a response.
 
@@ -64,7 +65,7 @@ class StubRiskModel(RiskModel):
                 configuration (defaults to ``"stub-0.0.0"``), never hardcoded as
                 a secret.
         """
-        self._model_version = model_version
+        self._model_version = model_version if model_version.startswith("stub-") else f"stub-{model_version}"
 
     @property
     def model_version(self) -> str:

@@ -278,6 +278,7 @@ def interpolate_short_gaps(
 # --- Per-city cleaning -----------------------------------------------------
 
 
+# Produce one city/source daily frame. Range checks precede bounded gap interpolation so rejected observations count as missing.
 def clean_city(
     raw: dict[str, Any],
     source_key: str,

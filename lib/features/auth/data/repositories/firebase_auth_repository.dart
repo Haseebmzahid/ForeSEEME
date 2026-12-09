@@ -11,6 +11,7 @@ import 'package:fyp_foreseeme/features/auth/domain/exceptions/auth_exception.dar
 import 'package:fyp_foreseeme/features/auth/domain/models/user_model.dart';
 import 'package:fyp_foreseeme/features/auth/domain/repositories/auth_repository.dart';
 
+// Adapt Firebase Auth and Google Sign-In to app user and error types. The repository also coordinates session setup and sign-out cleanup.
 class FirebaseAuthRepository implements AuthRepository {
   final firebase_auth.FirebaseAuth _firebaseAuth;
   final GoogleSignIn _googleSignIn;

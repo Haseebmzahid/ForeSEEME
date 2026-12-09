@@ -20,11 +20,12 @@ from fastapi.responses import JSONResponse
 from app.config import Settings, get_settings
 from app.inference_auth import require_inference_caller
 from app.logging_config import configure_logging
-from app.models.risk_model import RiskModel
+from app.models.risk_model import RiskModel, StubRiskModel
 from app.predict import load_risk_model
 from app.schemas import PredictRequest, RiskEstimateResponse
 
 
+# Resolve the model when the ASGI app is built. Request handlers reuse that instance for inference.
 def create_app(
     settings: Settings | None = None,
     model: RiskModel | None = None,
@@ -33,10 +34,8 @@ def create_app(
 
     Args:
         settings: Optional settings override (defaults to env-derived settings).
-        model: Optional :class:`RiskModel` override. When omitted, the real
-            promoted model is loaded from the artifact path, falling back to the
-            deterministic :class:`StubRiskModel` if the artifact is absent or
-            corrupt (Sprint 1 graceful-degradation behaviour preserved).
+        model: Optional :class:`RiskModel` override. By default, requests use
+            the accepted primary, the stable forest, or the deterministic stub.
 
     Returns:
         A configured :class:`FastAPI` instance.
@@ -46,7 +45,7 @@ def create_app(
 
     if model is not None:
         risk_model: RiskModel = model
-        model_loaded = True
+        model_loaded = not isinstance(model, StubRiskModel)
         active_version = getattr(model, "model_version", settings.model_version)
     else:
         risk_model, model_loaded, active_version = load_risk_model(settings)

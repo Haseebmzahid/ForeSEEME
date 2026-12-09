@@ -151,6 +151,7 @@ def semver_sort_key(version: str) -> tuple[int, int, int, int, str]:
             is_release, prerelease)
 
 
+# Inference and publishing use this resolver to choose among promoted bundles; candidate_model.joblib has a separate path.
 def latest_model_artifact(artifacts_dir: Path | None = None) -> Path | None:
     """The highest-semver promoted ``model_<version>.joblib`` under ``artifacts_dir``.
 

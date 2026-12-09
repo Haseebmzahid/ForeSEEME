@@ -1,0 +1,220 @@
+{
+  "entries": {
+    "raw/aqi/Islamabad.json": {
+      "bytes": 124490,
+      "city": "Islamabad",
+      "fetched_at": "2026-12-09T07:25:11.459087+00:00",
+      "params": {
+        "end_date": "2026-12-03",
+        "hourly": "pm2_5,pm10,us_aqi",
+        "latitude": 33.6844,
+        "longitude": 73.0479,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/aqi/Islamabad.json",
+      "sha256": "3c403bb3c5447808ecd5152cd07d9fce1064eedb49cb6605390f1cda21bffc1f",
+      "source": "open_meteo_air_quality",
+      "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/aqi/Karachi.json": {
+      "bytes": 122450,
+      "city": "Karachi",
+      "fetched_at": "2026-12-09T07:25:13.907644+00:00",
+      "params": {
+        "end_date": "2026-12-03",
+        "hourly": "pm2_5,pm10,us_aqi",
+        "latitude": 24.8607,
+        "longitude": 67.0011,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/aqi/Karachi.json",
+      "sha256": "65314e48156698aac0f89376b6e4dc636b88ba30c1a3ac0c7d7561b409ac2009",
+      "source": "open_meteo_air_quality",
+      "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/aqi/Lahore.json": {
+      "bytes": 127555,
+      "city": "Lahore",
+      "fetched_at": "2026-12-09T07:25:13.208853+00:00",
+      "params": {
+        "end_date": "2026-12-03",
+        "hourly": "pm2_5,pm10,us_aqi",
+        "latitude": 31.5497,
+        "longitude": 74.3436,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/aqi/Lahore.json",
+      "sha256": "07e160e14d6ae005ee7e137e3ea600b5771c1b909d8ac87524ec1bc6432e4ccf",
+      "source": "open_meteo_air_quality",
+      "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/aqi/Peshawar.json": {
+      "bytes": 124974,
+      "city": "Peshawar",
+      "fetched_at": "2026-12-09T07:25:14.766619+00:00",
+      "params": {
+        "end_date": "2026-12-03",
+        "hourly": "pm2_5,pm10,us_aqi",
+        "latitude": 34.0151,
+        "longitude": 71.5249,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/aqi/Peshawar.json",
+      "sha256": "6ed761a980e32ae16be2cc69a600754180c7121bc697560be4e569a58ee5fe88",
+      "source": "open_meteo_air_quality",
+      "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/aqi/Rawalpindi.json": {
+      "bytes": 124486,
+      "city": "Rawalpindi",
+      "fetched_at": "2026-12-09T07:25:12.476034+00:00",
+      "params": {
+        "end_date": "2026-12-03",
+        "hourly": "pm2_5,pm10,us_aqi",
+        "latitude": 33.5651,
+        "longitude": 73.0169,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/aqi/Rawalpindi.json",
+      "sha256": "36ca9bc86e7b93e51ebfeab16318bb60b8afc830d4928317c929144c2e53306a",
+      "source": "open_meteo_air_quality",
+      "url": "https://air-quality-api.open-meteo.com/v1/air-quality",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/weather/Islamabad.json": {
+      "bytes": 87502,
+      "city": "Islamabad",
+      "fetched_at": "2026-12-09T07:25:06.942875+00:00",
+      "params": {
+        "daily": "temperature_2m_mean,precipitation_sum",
+        "end_date": "2026-12-03",
+        "hourly": "relative_humidity_2m",
+        "latitude": 33.6844,
+        "longitude": 73.0479,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/weather/Islamabad.json",
+      "sha256": "78f7d379ef17e1e3dd32edfd9b31e9c86c4d10b2f7ed7526036f08d1f56f25c6",
+      "source": "open_meteo_weather",
+      "url": "https://archive-api.open-meteo.com/v1/archive",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/weather/Karachi.json": {
+      "bytes": 87483,
+      "city": "Karachi",
+      "fetched_at": "2026-12-09T07:25:08.556825+00:00",
+      "params": {
+        "daily": "temperature_2m_mean,precipitation_sum",
+        "end_date": "2026-12-03",
+        "hourly": "relative_humidity_2m",
+        "latitude": 24.8607,
+        "longitude": 67.0011,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/weather/Karachi.json",
+      "sha256": "728534ad1c346d471eaeab5c647355a1c1dea7674e541c43e093e3af2c2140fb",
+      "source": "open_meteo_weather",
+      "url": "https://archive-api.open-meteo.com/v1/archive",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/weather/Lahore.json": {
+      "bytes": 87499,
+      "city": "Lahore",
+      "fetched_at": "2026-12-09T07:25:07.910302+00:00",
+      "params": {
+        "daily": "temperature_2m_mean,precipitation_sum",
+        "end_date": "2026-12-03",
+        "hourly": "relative_humidity_2m",
+        "latitude": 31.5497,
+        "longitude": 74.3436,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/weather/Lahore.json",
+      "sha256": "6db47ddeed7459f5c85e04a530d57eb72ab483f29dd67db98a099d617806998e",
+      "source": "open_meteo_weather",
+      "url": "https://archive-api.open-meteo.com/v1/archive",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/weather/Peshawar.json": {
+      "bytes": 87499,
+      "city": "Peshawar",
+      "fetched_at": "2026-12-09T07:25:09.541507+00:00",
+      "params": {
+        "daily": "temperature_2m_mean,precipitation_sum",
+        "end_date": "2026-12-03",
+        "hourly": "relative_humidity_2m",
+        "latitude": 34.0151,
+        "longitude": 71.5249,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/weather/Peshawar.json",
+      "sha256": "780fa6b8cb712013c54a2f8f3887b20b1e6710c4a041b74aefaba8048c79aa8d",
+      "source": "open_meteo_weather",
+      "url": "https://archive-api.open-meteo.com/v1/archive",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    },
+    "raw/weather/Rawalpindi.json": {
+      "bytes": 87500,
+      "city": "Rawalpindi",
+      "fetched_at": "2026-12-09T07:25:07.400547+00:00",
+      "params": {
+        "daily": "temperature_2m_mean,precipitation_sum",
+        "end_date": "2026-12-03",
+        "hourly": "relative_humidity_2m",
+        "latitude": 33.5651,
+        "longitude": 73.0169,
+        "start_date": "2026-06-29",
+        "timezone": "UTC"
+      },
+      "path": "raw/weather/Rawalpindi.json",
+      "sha256": "1484711b8f878e8a9c70e7b1cb391d43f408b099c8be8cf43ea945a365dd171f",
+      "source": "open_meteo_weather",
+      "url": "https://archive-api.open-meteo.com/v1/archive",
+      "window": {
+        "end": "2026-12-03",
+        "start": "2026-06-29"
+      }
+    }
+  },
+  "version": 1
+}

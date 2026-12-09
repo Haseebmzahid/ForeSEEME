@@ -193,6 +193,7 @@ def _write_sidecar(
 # --- Per-city acquisition --------------------------------------------------
 
 
+# Fetch one city's archive weather for the requested window and record the provider metadata needed by cleaning.
 def acquire_city(
     client: AcquisitionBase,
     source: dict[str, Any],

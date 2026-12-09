@@ -244,6 +244,7 @@ def _write_sidecar(
 # --- Per-city acquisition --------------------------------------------------
 
 
+# Clip historical AQI requests to source coverage when enabled. Sidecars record actual coverage so missing observations stay visible.
 def acquire_city(
     client: AcquisitionBase,
     source: dict[str, Any],

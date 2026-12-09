@@ -15,6 +15,7 @@ import 'package:fyp_foreseeme/features/alerts/presentation/services/alert_deep_l
 /// background/terminated taps → [AlertDeepLinkRouter] then the injected
 /// [navigate] callback. This keeps Clean Architecture intact and makes the whole
 /// flow testable with fakes.
+// Connect incoming FCM events with foreground presentation, inbox read state and user-initiated navigation.
 class FcmMessageHandler {
   FcmMessageHandler({
     required PushMessagingService messaging,

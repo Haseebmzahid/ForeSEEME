@@ -1,0 +1,66 @@
+{
+  "city": "Peshawar",
+  "clipped_to_coverage": false,
+  "covered_window": {
+    "end": "2026-12-03",
+    "start": "2026-06-29"
+  },
+  "effective_window": {
+    "end": "2026-12-03",
+    "start": "2026-06-29"
+  },
+  "missing_variables": [],
+  "note": "Raw, unaggregated Open-Meteo air-quality response. AQI is the scarcest source; earlier values are NOT back-filled. The pre-coverage period is missing-by-design for downstream phases.",
+  "partial_coverage": false,
+  "pipeline_version": "m5.5",
+  "quality_report_path": "D:\\FYP ForeSeeMe\\fyp_foreseeme\\data_refresh\\2026-12-03\\reports\\quality_open_meteo_air_quality.json",
+  "raw_file": "raw/aqi/Peshawar.json",
+  "requested_window": {
+    "end": "2026-12-03",
+    "start": "2026-06-29"
+  },
+  "sha256": "6ed761a980e32ae16be2cc69a600754180c7121bc697560be4e569a58ee5fe88",
+  "source": "open_meteo_air_quality",
+  "structural_issues": [],
+  "variables": [
+    {
+      "api_param": "pm2_5",
+      "coverage": {
+        "earliest": "2026-06-29",
+        "latest": "2026-12-03",
+        "nonnull_points": 3792,
+        "total_points": 3792
+      },
+      "granularity": "hourly",
+      "name": "pm2_5",
+      "present": true,
+      "units": "\u00b5g/m\u00b3"
+    },
+    {
+      "api_param": "pm10",
+      "coverage": {
+        "earliest": "2026-06-29",
+        "latest": "2026-12-03",
+        "nonnull_points": 3792,
+        "total_points": 3792
+      },
+      "granularity": "hourly",
+      "name": "pm10",
+      "present": true,
+      "units": "\u00b5g/m\u00b3"
+    },
+    {
+      "api_param": "us_aqi",
+      "coverage": {
+        "earliest": "2026-06-29",
+        "latest": "2026-12-03",
+        "nonnull_points": 3792,
+        "total_points": 3792
+      },
+      "granularity": "hourly",
+      "name": "us_aqi",
+      "present": true,
+      "units": "US AQI"
+    }
+  ]
+}

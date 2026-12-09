@@ -79,6 +79,7 @@ class AdminApiException implements Exception {
   }
 }
 
+// Send admin requests with the session information expected by the backend. The backend owns authorization and the audit trail.
 class AdminApiClient {
   final http.Client _client;
   AdminApiClient(this._client);

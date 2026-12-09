@@ -1,3 +1,4 @@
+// Adapt published risk documents into the independent disease rows and history consumed by the explorer.
 import '../../../risk/domain/models/risk_estimate_model.dart';
 import '../models/disease_risk_estimate.dart';
 

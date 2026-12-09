@@ -205,6 +205,16 @@ def time_sort(df: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values(KEY, kind="mergesort").reset_index(drop=True)
 
 
+def week_splits(frame: pd.DataFrame, splitter: TimeSeriesSplit) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Keep every city in an ISO week on the same side of a temporal fold."""
+    keys = (frame.iso_year * 100 + frame.week_of_year).to_numpy()
+    weeks = np.unique(keys)
+    return [
+        (np.flatnonzero(np.isin(keys, weeks[fit])), np.flatnonzero(np.isin(keys, weeks[val])))
+        for fit, val in splitter.split(weeks)
+    ]
+
+
 def _param_grid(search_cfg: dict[str, Any]) -> dict[str, list[Any]]:
     """Map config grid keys to the Pipeline's ``rf__<param>`` namespace."""
     return {f"rf__{k}": v for k, v in search_cfg["param_grid"].items()}
@@ -215,10 +225,11 @@ def run_search(
     X: pd.DataFrame,
     y: pd.Series,
     cfg: dict[str, Any],
+    *, cv: list[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> RandomizedSearchCV | GridSearchCV:
     """Tune ``estimator`` over the config search space with temporal CV."""
     search_cfg = cfg["search"]
-    cv = build_cv(search_cfg)
+    cv = build_cv(search_cfg) if cv is None else cv
     grid = _param_grid(search_cfg)
     seed = int(cfg["random_state"])
     method = search_cfg.get("method", "randomized")
@@ -275,7 +286,7 @@ def temporal_oof(
     estimator: Pipeline,
     X: pd.DataFrame,
     y: pd.Series,
-    cv: TimeSeriesSplit,
+    cv: TimeSeriesSplit | list[tuple[np.ndarray, np.ndarray]],
     classes: list[str],
 ) -> OOFResult:
     """Out-of-fold predictions under ``TimeSeriesSplit``.
@@ -292,7 +303,8 @@ def temporal_oof(
     proba = np.zeros((n, len(classes)), dtype=float)
     covered = np.zeros(n, dtype=bool)
 
-    for tr_idx, te_idx in cv.split(Xv):
+    folds = cv.split(Xv) if isinstance(cv, TimeSeriesSplit) else cv
+    for tr_idx, te_idx in folds:
         model = clone(estimator)
         model.fit(Xv.iloc[tr_idx], yv[tr_idx])
         pred[te_idx] = model.predict(Xv.iloc[te_idx])
@@ -475,6 +487,7 @@ def _trial_records(search: Any) -> list[dict[str, Any]]:
     return rows
 
 
+# Fit and tune one disease pipeline on the training partition. Time-ordered out-of-fold predictions provide diagnostics before held-out evaluation.
 def train_disease(
     df: pd.DataFrame, disease: str, feature_names: list[str], cfg: dict[str, Any]
 ) -> DiseaseRun:
@@ -491,10 +504,11 @@ def train_disease(
     y = y_all[mask].astype(str).reset_index(drop=True)
 
     logger.info("[%s] tuning over %d rows, %d features", disease, len(X), len(feature_names))
-    search = run_search(build_estimator(cfg), X, y, cfg)
+    cv = week_splits(ordered.loc[mask], build_cv(cfg["search"]))
+    search = run_search(build_estimator(cfg), X, y, cfg, cv=cv)
+    # Keep the search winner for serialization. Fold-specific fits below supply diagnostic predictions.
     best: Pipeline = search.best_estimator_
 
-    cv = build_cv(cfg["search"])
     oof = temporal_oof(build_estimator(cfg).set_params(**search.best_params_), X, y, cv, classes)
     metrics = evaluate_oof(oof, float(cfg["evaluation"]["low_confidence_threshold"]))
 
@@ -613,6 +627,7 @@ def build_reproducibility_record(
     }
 
 
+# Store the fitted pipelines with the ordered input columns and metadata the serving loader needs.
 def build_bundle(
     runs: list[DiseaseRun], feature_names: list[str], cfg: dict[str, Any]
 ) -> dict[str, Any]:
@@ -799,7 +814,7 @@ def _write_calibration_plots(
     """Reliability curves for the 'High' risk class, per disease (assessment)."""
     classes = cfg.get("classes", DEFAULT_CLASSES)
     bins = int(cfg["evaluation"]["calibration_bins"])
-    cv = build_cv(cfg["search"])
+    splitter = build_cv(cfg["search"])
     ordered = time_sort(df)
     for r in runs:
         target_col = f"{r.disease}_{cfg['target_label']}"
@@ -810,6 +825,7 @@ def _write_calibration_plots(
         est = build_estimator(cfg).set_params(
             **{f"rf__{k}": v for k, v in r.best_params.items()}
         )
+        cv = week_splits(ordered.loc[mask], splitter)
         oof = temporal_oof(est, X, y, cv, classes)
         plot_calibration(oof.y_true, oof.proba, classes, "High", bins,
                          f"{r.disease} — calibration (High, OvR)",

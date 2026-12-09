@@ -238,6 +238,7 @@ def _utcnow_iso() -> str:
 # --- The framework ---------------------------------------------------------
 
 
+# Historical acquisition and scheduled inference share this HTTP and cache layer. The caller supplies the request window and cache namespace.
 class AcquisitionBase:
     """Reusable fetch-with-cache + manifest engine for source pipelines.
 
@@ -303,6 +304,7 @@ class AcquisitionBase:
         manifest = load_manifest(self.manifest_path)
         entry = manifest["entries"].get(key)
 
+        # The cache check includes the requested window because adapter filenames can be reused across windows.
         if self._cache_is_valid(target, entry, window):
             self.log.info(
                 "cache_hit",

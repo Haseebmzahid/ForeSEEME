@@ -65,6 +65,7 @@ def request_to_base(request: PredictRequest) -> pd.DataFrame:
     }])
 
 
+# Use offline feature engineering for both single observations and trailing windows, then retain the stored model columns.
 def engineer_serving_features(
     base: pd.DataFrame, feature_names: list[str]
 ) -> pd.DataFrame:

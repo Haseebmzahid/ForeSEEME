@@ -241,6 +241,7 @@ def elevation(db, actor, state):
     return verified if int(verified) > previous.get("revokedThrough", -1) and time.time() < expiry else -1
 
 
+# Resolve the authenticated actor, verify current admin eligibility and require the bound elevated session for protected operations.
 def authorize(request: Request):
     try:
         token = bearer_token(request)
@@ -515,6 +516,7 @@ def valid_key(value: str) -> str:
     return value
 
 
+# Commit the operational document change and its audit entry in one Firestore transaction.
 def audited_document_write(db, actor, action, ref, apply):
     request_id = uuid4().hex
     audit_ref, event = audit(db, actor, action, ref.id, request_id, "success", action)

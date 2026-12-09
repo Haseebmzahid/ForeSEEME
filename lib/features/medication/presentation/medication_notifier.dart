@@ -28,6 +28,7 @@ class MedicationNotifier extends AsyncNotifier<void> {
   /// contextual `MedicationCoachingService` content and a category-based
   /// deep-link payload. Never throws from the scheduling step: it's
   /// best-effort and already reports its own errors.
+  // Medication mutations coordinate the persisted plan with the local notification schedule for that plan.
   Future<MedicationModel> addMedication(MedicationModel medication) async {
     state = const AsyncValue.loading();
     try {

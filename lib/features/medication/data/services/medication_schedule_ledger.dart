@@ -99,6 +99,7 @@ class MedicationImmediateIds {
 
 /// Builds a desired schedule without touching Android. Reconciliation owns all
 /// platform mutations; persisted allocation resolves even deliberate hash collisions.
+// Keep device-side scheduling records so medication changes and refreshes can reconcile planned notifications with existing ones.
 class MedicationScheduleLedger implements NotificationScheduler {
   final SharedPreferences preferences;
   final NotificationScheduler platform;

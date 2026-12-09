@@ -14,7 +14,7 @@ VALID = dict(city="Lahore", temperature=34.5, humidity=62.0,
 
 
 class RecordingModel:
-    model_version = "test-validation"
+    model_version = "stub-test-validation"
 
     def __init__(self):
         self.requests = []

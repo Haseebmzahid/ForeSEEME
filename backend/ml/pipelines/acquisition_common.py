@@ -132,6 +132,7 @@ class PayloadIssue:
         return f"{self.variable}: {self.kind} — {self.detail}"
 
 
+# Check the provider's timestamp and variable arrays before downstream stages align measurements to dates.
 def validate_payload_structure(
     payload: dict[str, Any], specs: list[VariableSpec]
 ) -> list[PayloadIssue]:

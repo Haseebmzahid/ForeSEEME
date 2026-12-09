@@ -117,6 +117,7 @@ class StageQuality:
 
 
 @dataclass
+# Collect stage measurements for operational review. The reports accompany the data products and preserve the latest record for each stage.
 class QualityReport:
     """Aggregated data-quality observability for one dataset's ingestion run.
 

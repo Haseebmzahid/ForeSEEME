@@ -5,6 +5,7 @@ import '../domain/models/user_model.dart';
 import 'package:fyp_foreseeme/features/auth/presentation/auth_providers.dart';
 import 'package:fyp_foreseeme/features/auth/presentation/auth_state.dart';
 
+// Translate repository results into UI states for sign-in, verification, second factor and sign-out.
 class AuthNotifier extends Notifier<AuthState> {
   late final AuthRepository _repository;
 

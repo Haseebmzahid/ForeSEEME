@@ -147,6 +147,7 @@ class DispatchTimings:
 # --- Orchestration ----------------------------------------------------------
 
 
+# Read published risk history, select recipients and stage their inbox entries and per-device deliveries before the delivery worker sends them.
 def run(
     *,
     history: RiskHistoryProvider,
@@ -556,6 +557,7 @@ class FirestoreUserDirectory:
         return self._target_user(user_doc, self._profile(uid), (registration,))
 
 
+# Recheck whether a queued delivery is still valid against the user's current state and the latest city risk.
 def eligibility_rejection(event, user, latest, previous):
     if latest is None or previous is None or (
         latest.doc_id,

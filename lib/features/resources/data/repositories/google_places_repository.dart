@@ -16,6 +16,7 @@ import 'package:fyp_foreseeme/features/resources/domain/repositories/places_repo
 /// budget ([maxLiveCalls]) is spent, a stale cache entry is served if present,
 /// else [PlacesQuotaExceededException] is thrown. The `http.Client` and clock
 /// are injectable for offline tests.
+// Look up nearby care from coordinates and translate Google Places results into the app's hospital model.
 class GooglePlacesRepository implements PlacesRepository {
   GooglePlacesRepository({
     required String apiKey,
